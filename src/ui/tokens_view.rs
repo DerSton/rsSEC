@@ -307,6 +307,33 @@ fn render_settings_section(ui: &mut Ui, entry: &mut TokenEntry) {
                     );
                     ui.end_row();
 
+                    ui.label("Tags");
+                    ui.horizontal_wrapped(|ui| {
+                        let mut remove_tag_idx: Option<usize> = None;
+                        for (idx, tag) in entry.draft.tags.iter().enumerate() {
+                            if ui.small_button(format!("#{tag} ×")).clicked() {
+                                remove_tag_idx = Some(idx);
+                            }
+                        }
+                        if let Some(idx) = remove_tag_idx {
+                            entry.draft.tags.remove(idx);
+                        }
+
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut entry.draft.tag_input)
+                                .hint_text("add tag")
+                                .desired_width(88.0),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter || ui.small_button("+").clicked())
+                            && !entry.draft.tag_input.trim().is_empty()
+                        {
+                            entry.draft.add_tags_from_input();
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Permissions");
                     ui.vertical(|ui| {
                         ui.checkbox(&mut entry.draft.perm_create_domain, "Create domains");

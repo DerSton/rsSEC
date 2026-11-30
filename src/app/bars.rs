@@ -21,7 +21,9 @@ struct TopBarSnapshot {
     active_loading: bool,
     summary: DiffSummary,
     has_zone: bool,
-    token_items: Vec<(Uuid, String, usize)>,
+    token_items: Vec<(Uuid, String, String, usize)>,
+    available_tags: Vec<String>,
+    tag_filter: Option<String>,
     selected_token_id: Option<Uuid>,
     selected_token_name: Option<String>,
     selected_token_dirty: bool,
@@ -124,11 +126,25 @@ impl DesecApp {
             .and_then(|d| d.zone.as_ref())
             .map(ZoneState::summary)
             .unwrap_or_default();
+        let tag_filter = acc.token_manager.tag_filter.clone();
+        let available_tags = acc.token_manager.available_tags();
         let token_items = acc
             .token_manager
             .tokens
             .iter()
-            .map(|t| (t.remote.id, token_display_name(t), t.pending_changes()))
+            .filter(|t| {
+                tag_filter
+                    .as_deref()
+                    .is_none_or(|tag| t.draft.tags.iter().any(|x| x == tag))
+            })
+            .map(|t| {
+                (
+                    t.remote.id,
+                    token_display_name(t),
+                    format_tags_suffix(&t.draft.tags),
+                    t.pending_changes(),
+                )
+            })
             .collect();
         let sel_tok = acc.token_manager.selected();
 
@@ -143,6 +159,8 @@ impl DesecApp {
             summary,
             has_zone: active_dom.is_some_and(|d| d.zone.is_some()),
             token_items,
+            available_tags,
+            tag_filter,
             selected_token_id: acc.token_manager.selected_token_id,
             selected_token_name: sel_tok.map(token_display_name),
             selected_token_dirty: sel_tok.is_some_and(TokenEntry::is_dirty),
@@ -166,6 +184,7 @@ impl DesecApp {
         let mut refresh_clicked = false;
         let mut discard_clicked = false;
         let mut selected_token_changed: Option<Uuid> = None;
+        let mut tag_filter_changed: Option<Option<String>> = None;
         let mut refresh_tokens_clicked = false;
         let mut new_token_clicked = false;
         let mut save_token_clicked = false;
@@ -232,17 +251,53 @@ impl DesecApp {
                     ui.label("Token");
                     let current_tok = snap.selected_token_name.as_deref().unwrap_or("None");
                     ui.add_enabled_ui(can_act_on_tokens, |ui| {
+                        if !snap.available_tags.is_empty() || snap.tag_filter.is_some() {
+                            let tag_label = snap
+                                .tag_filter
+                                .as_deref()
+                                .map(|t| format!("#{t}"))
+                                .unwrap_or_else(|| "All tags".to_owned());
+                            egui::ComboBox::from_id_salt("token_tag_filter")
+                                .selected_text(tag_label)
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(snap.tag_filter.is_none(), "All tags")
+                                        .clicked()
+                                        && snap.tag_filter.is_some()
+                                    {
+                                        tag_filter_changed = Some(None);
+                                    }
+                                    for tag in &snap.available_tags {
+                                        let selected =
+                                            snap.tag_filter.as_deref() == Some(tag.as_str());
+                                        if ui
+                                            .selectable_label(selected, format!("#{tag}"))
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            tag_filter_changed = Some(Some(tag.clone()));
+                                        }
+                                    }
+                                });
+                        }
+
                         egui::ComboBox::from_id_salt("token_selector")
                             .selected_text(current_tok)
                             .width(240.0)
                             .show_ui(ui, |ui| {
-                                for (id, name, pending) in &snap.token_items {
+                                for (id, name, tags, pending) in &snap.token_items {
                                     let selected = snap.selected_token_id == Some(*id);
+                                    let display = match (tags.is_empty(), *pending > 0) {
+                                        (true, false) => name.clone(),
+                                        (true, true) => format!("{name} [{pending}]"),
+                                        (false, false) => format!("{name}  {tags}"),
+                                        (false, true) => format!("{name}  {tags} [{pending}]"),
+                                    };
                                     let label = if *pending > 0 {
-                                        RichText::new(format!("{name} [{pending}]"))
-                                            .color(color_modified(ui))
+                                        RichText::new(display).color(color_modified(ui))
                                     } else {
-                                        RichText::new(name)
+                                        RichText::new(display)
                                     };
                                     if ui.selectable_label(selected, label).clicked() && !selected {
                                         selected_token_changed = Some(*id);
@@ -366,6 +421,35 @@ impl DesecApp {
             && let Some(zone) = &mut dom.zone
         {
             zone.discard_all();
+        } else if let Some(new_filter) = tag_filter_changed {
+            let fetch_tid = if let Some(acc) = self.account_mut(&account_id) {
+                acc.token_manager.tag_filter = new_filter.clone();
+                if let Some(tag) = new_filter.as_deref() {
+                    let current_matches = acc
+                        .token_manager
+                        .selected()
+                        .is_some_and(|t| t.draft.tags.iter().any(|x| x == tag));
+                    if !current_matches
+                        && let Some(first_id) = acc
+                            .token_manager
+                            .tokens
+                            .iter()
+                            .find(|t| t.draft.tags.iter().any(|x| x == tag))
+                            .map(|t| t.remote.id)
+                    {
+                        acc.token_manager.selected_token_id = Some(first_id);
+                    }
+                }
+                acc.token_manager
+                    .selected()
+                    .filter(|e| e.policies.is_none() && !e.loading_policies)
+                    .map(|e| e.remote.id)
+            } else {
+                None
+            };
+            if let Some(tid) = fetch_tid {
+                self.request_fetch_token_policies(&account_id, tid);
+            }
         } else if let Some(tid) = selected_token_changed {
             let needs_fetch = if let Some(acc) = self.account_mut(&account_id) {
                 acc.token_manager.selected_token_id = Some(tid);
@@ -499,4 +583,11 @@ fn token_display_name(entry: &TokenEntry) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+fn format_tags_suffix(tags: &[String]) -> String {
+    tags.iter()
+        .map(|t| format!("#{t}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

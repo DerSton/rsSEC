@@ -2,11 +2,13 @@ use desec::api::tokens::TokenUpdate;
 use eframe::egui::{self, RichText};
 
 use crate::token::scrub_secret;
+use crate::token_model::{format_name_with_tags, normalize_tag};
 use crate::ui::theme::{color_added, color_deleted, color_modified};
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateTokenModal {
     pub name: String,
+    pub tags_input: String,
     pub perm_create_domain: bool,
     pub perm_delete_domain: bool,
     pub perm_manage_tokens: bool,
@@ -51,6 +53,11 @@ pub fn render_create_token_modal(
                         .hint_text("Token name")
                         .desired_width(f32::INFINITY),
                 );
+                ui.add(
+                    egui::TextEdit::singleline(&mut modal.tags_input)
+                        .hint_text("Tags (optional, e.g. traefik, prod)")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.add_space(6.0);
                 ui.checkbox(&mut modal.perm_create_domain, "Create domains");
                 ui.checkbox(&mut modal.perm_delete_domain, "Delete domains");
@@ -71,13 +78,23 @@ pub fn render_create_token_modal(
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!modal.creating, |ui| {
                     if ui.button("Create").clicked() {
-                        let update = TokenUpdate::new()
-                            .name(modal.name.trim())
-                            .perm_create_domain(modal.perm_create_domain)
-                            .perm_delete_domain(modal.perm_delete_domain)
-                            .perm_manage_tokens(modal.perm_manage_tokens)
-                            .auto_policy(modal.auto_policy);
-                        action = CreateTokenAction::Create(update);
+                        let tags: Vec<String> = modal
+                            .tags_input
+                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                            .filter_map(normalize_tag)
+                            .collect();
+                        match format_name_with_tags(&modal.name, &tags) {
+                            Ok(encoded_name) => {
+                                let update = TokenUpdate::new()
+                                    .name(encoded_name)
+                                    .perm_create_domain(modal.perm_create_domain)
+                                    .perm_delete_domain(modal.perm_delete_domain)
+                                    .perm_manage_tokens(modal.perm_manage_tokens)
+                                    .auto_policy(modal.auto_policy);
+                                action = CreateTokenAction::Create(update);
+                            }
+                            Err(err) => modal.error = Some(err),
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         action = CreateTokenAction::Cancel;

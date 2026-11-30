@@ -9,6 +9,71 @@ use desec::{DjangoDuration, RecordType, Subname};
 use ipnet::IpNet;
 use uuid::Uuid;
 
+pub const MAX_TOKEN_NAME_LEN: usize = 178;
+
+/// Normalizes a user-entered tag (`"#Traefik"` -> `Some("traefik")`).
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Splits trailing `#tag` tokens from a deSEC token `name`.
+pub fn parse_name_and_tags(raw: &str) -> (String, Vec<String>) {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let mut split_idx = words.len();
+    while split_idx > 0 {
+        let w = words[split_idx - 1];
+        if w.starts_with('#') && normalize_tag(w).is_some() {
+            split_idx -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let base_name = words[..split_idx].join(" ");
+    let mut tags = Vec::new();
+    for w in &words[split_idx..] {
+        if let Some(tag) = normalize_tag(w)
+            && !tags.contains(&tag)
+        {
+            tags.push(tag);
+        }
+    }
+    (base_name, tags)
+}
+
+/// Serializes a base name and tags back into deSEC's `name` field (`<= 178` chars).
+pub fn format_name_with_tags(base_name: &str, tags: &[String]) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed = base_name.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for raw in tags {
+        let tag = normalize_tag(raw)
+            .ok_or_else(|| format!("Invalid tag '{raw}' (use letters, digits, '-' or '_')."))?;
+        if seen.insert(tag.clone()) {
+            parts.push(format!("#{tag}"));
+        }
+    }
+
+    let combined = parts.join(" ");
+    if combined.len() > MAX_TOKEN_NAME_LEN {
+        return Err(format!(
+            "Token name with tags exceeds deSEC's {MAX_TOKEN_NAME_LEN}-character limit."
+        ));
+    }
+    Ok(combined)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
     pub id: Uuid,
@@ -89,10 +154,11 @@ fn parse_u64_or_zero(raw: &str, label: &str) -> Result<u64, String> {
         .map_err(|_| format!("{label}: '{trimmed}' is not a valid number."))
 }
 
-/// Editable local draft for a token's metadata, permissions, timeouts, and allowed subnets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenDraft {
     pub name: String,
+    pub tags: Vec<String>,
+    pub tag_input: String,
     pub perm_create_domain: bool,
     pub perm_delete_domain: bool,
     pub perm_manage_tokens: bool,
@@ -104,8 +170,11 @@ pub struct TokenDraft {
 
 impl TokenDraft {
     pub fn from_info(info: &TokenInfo) -> Self {
+        let (name, tags) = parse_name_and_tags(&info.name);
         Self {
-            name: info.name.clone(),
+            name,
+            tags,
+            tag_input: String::new(),
             perm_create_domain: info.perm_create_domain,
             perm_delete_domain: info.perm_delete_domain,
             perm_manage_tokens: info.perm_manage_tokens,
@@ -116,8 +185,23 @@ impl TokenDraft {
         }
     }
 
+    pub fn add_tags_from_input(&mut self) {
+        for part in self
+            .tag_input
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        {
+            if let Some(tag) = normalize_tag(part)
+                && !self.tags.contains(&tag)
+            {
+                self.tags.push(tag);
+            }
+        }
+        self.tag_input.clear();
+    }
+
     pub fn is_dirty(&self, remote: &TokenInfo) -> bool {
-        if self.name.trim() != remote.name
+        let formatted_name = format_name_with_tags(&self.name, &self.tags);
+        if formatted_name.as_deref() != Ok(remote.name.as_str())
             || self.perm_create_domain != remote.perm_create_domain
             || self.perm_delete_domain != remote.perm_delete_domain
             || self.perm_manage_tokens != remote.perm_manage_tokens
@@ -151,9 +235,9 @@ impl TokenDraft {
         let mut update = TokenUpdate::new();
         let mut changed = false;
 
-        let trimmed_name = self.name.trim();
-        if trimmed_name != remote.name {
-            update = update.name(trimmed_name);
+        let encoded_name = format_name_with_tags(&self.name, &self.tags)?;
+        if encoded_name != remote.name {
+            update = update.name(encoded_name);
             changed = true;
         }
         if self.perm_create_domain != remote.perm_create_domain {
@@ -713,5 +797,22 @@ mod tests {
 
         dur.enabled = false;
         assert_eq!(dur.parse_secs("Max age").unwrap(), None);
+    }
+
+    #[test]
+    fn parses_and_formats_token_tags_within_desec_limit() {
+        let (base, tags) = parse_name_and_tags("edge-eu #Traefik #prod #traefik");
+        assert_eq!(base, "edge-eu");
+        assert_eq!(tags, vec!["traefik", "prod"]);
+
+        let formatted = format_name_with_tags(&base, &tags).unwrap();
+        assert_eq!(formatted, "edge-eu #traefik #prod");
+
+        let (plain_base, plain_tags) = parse_name_and_tags("plain token name");
+        assert_eq!(plain_base, "plain token name");
+        assert!(plain_tags.is_empty());
+
+        let too_long = "a".repeat(MAX_TOKEN_NAME_LEN);
+        assert!(format_name_with_tags(&too_long, &["traefik".to_owned()]).is_err());
     }
 }

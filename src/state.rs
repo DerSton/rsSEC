@@ -72,7 +72,6 @@ impl TokenEntry {
     }
 }
 
-/// Ephemeral in-RAM state for an account's Token & Policy Manager view.
 #[derive(Debug, Clone, Default)]
 pub struct TokenManagerState {
     pub loaded: bool,
@@ -82,11 +81,22 @@ pub struct TokenManagerState {
     pub error: Option<String>,
     pub tokens: Vec<TokenEntry>,
     pub selected_token_id: Option<Uuid>,
+    pub tag_filter: Option<String>,
 }
 
 impl TokenManagerState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn available_tags(&self) -> Vec<String> {
+        let mut tags = BTreeSet::new();
+        for entry in &self.tokens {
+            for tag in &entry.draft.tags {
+                tags.insert(tag.clone());
+            }
+        }
+        tags.into_iter().collect()
     }
 
     pub fn selected(&self) -> Option<&TokenEntry> {
