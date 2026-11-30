@@ -176,10 +176,7 @@ fn render_account_row(
     item: &AccountListItem,
     action: &mut AccountsModalAction,
 ) {
-    let is_editing = modal
-        .editing
-        .as_ref()
-        .is_some_and(|(id, _)| id == &item.id);
+    let is_editing = modal.editing.as_ref().is_some_and(|(id, _)| id == &item.id);
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());

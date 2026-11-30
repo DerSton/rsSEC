@@ -809,11 +809,7 @@ mod tests {
         loc[9] = "inf".to_owned();
         assert!(validate_and_format("LOC", &loc).is_err());
 
-        let svcb = vec![
-            "1".to_owned(),
-            ".".to_owned(),
-            r#"alpn="h2,h3"#.to_owned(),
-        ];
+        let svcb = vec!["1".to_owned(), ".".to_owned(), r#"alpn="h2,h3"#.to_owned()];
         assert!(validate_and_format("HTTPS", &svcb).is_err());
     }
 }

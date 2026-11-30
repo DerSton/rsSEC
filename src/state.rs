@@ -1,7 +1,150 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use uuid::Uuid;
+
 use crate::model::{DomainSummary, RrsetData, RrsetKey, ZoneState};
 use crate::token::{AccountSource, StoredAccount, scrub_secret};
+use crate::token_model::{PolicyRule, TokenDraft, TokenInfo, TokenPolicyState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccountViewMode {
+    #[default]
+    Zones,
+    Tokens,
+}
+
+/// In-RAM state for a single deSEC token and its lazily-loaded scoping policies.
+#[derive(Debug, Clone)]
+pub struct TokenEntry {
+    pub remote: TokenInfo,
+    pub draft: TokenDraft,
+    pub policies: Option<TokenPolicyState>,
+    pub loading_policies: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl TokenEntry {
+    pub fn from_info(info: TokenInfo) -> Self {
+        let draft = TokenDraft::from_info(&info);
+        Self {
+            remote: info,
+            draft,
+            policies: None,
+            loading_policies: false,
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.draft.is_dirty(&self.remote)
+            || self
+                .policies
+                .as_ref()
+                .is_some_and(TokenPolicyState::is_dirty)
+    }
+
+    pub fn pending_changes(&self) -> usize {
+        let token_changed = usize::from(self.draft.is_dirty(&self.remote));
+        let policy_changes = self
+            .policies
+            .as_ref()
+            .map_or(0, TokenPolicyState::pending_change_count);
+        token_changed + policy_changes
+    }
+
+    pub fn discard_changes(&mut self) {
+        self.draft = TokenDraft::from_info(&self.remote);
+        if let Some(p) = &mut self.policies {
+            p.discard();
+        }
+        self.error = None;
+    }
+
+    pub fn apply_saved(&mut self, info: TokenInfo, policies: Vec<PolicyRule>) {
+        self.draft = TokenDraft::from_info(&info);
+        self.remote = info;
+        self.policies = Some(TokenPolicyState::from_remote(policies));
+        self.loading_policies = false;
+        self.saving = false;
+        self.error = None;
+    }
+}
+
+/// Ephemeral in-RAM state for an account's Token & Policy Manager view.
+#[derive(Debug, Clone, Default)]
+pub struct TokenManagerState {
+    pub loaded: bool,
+    pub loading: bool,
+    pub creating: bool,
+    pub permission_denied: bool,
+    pub error: Option<String>,
+    pub tokens: Vec<TokenEntry>,
+    pub selected_token_id: Option<Uuid>,
+}
+
+impl TokenManagerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn selected(&self) -> Option<&TokenEntry> {
+        let id = self.selected_token_id?;
+        self.tokens.iter().find(|t| t.remote.id == id)
+    }
+
+    pub fn entry_mut(&mut self, id: Uuid) -> Option<&mut TokenEntry> {
+        self.tokens.iter_mut().find(|t| t.remote.id == id)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.loading
+            || self.creating
+            || self
+                .selected()
+                .is_some_and(|t| t.loading_policies || t.saving)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.tokens.iter().any(TokenEntry::is_dirty)
+    }
+
+    pub fn pending_changes(&self) -> usize {
+        self.tokens.iter().map(TokenEntry::pending_changes).sum()
+    }
+
+    /// Merges a fresh token list from deSEC while preserving any staged local edits on existing tokens.
+    pub fn sync_tokens(&mut self, fresh: Vec<TokenInfo>) {
+        let mut existing: BTreeMap<Uuid, TokenEntry> =
+            self.tokens.drain(..).map(|e| (e.remote.id, e)).collect();
+
+        for info in fresh {
+            if let Some(mut old) = existing.remove(&info.id) {
+                let was_draft_dirty = old.draft.is_dirty(&old.remote);
+                old.remote = info.clone();
+                if !was_draft_dirty {
+                    old.draft = TokenDraft::from_info(&info);
+                }
+                self.tokens.push(old);
+            } else {
+                self.tokens.push(TokenEntry::from_info(info));
+            }
+        }
+
+        self.loaded = true;
+        self.loading = false;
+        self.permission_denied = false;
+        self.error = None;
+
+        let selected_valid = self
+            .selected_token_id
+            .is_some_and(|id| self.tokens.iter().any(|t| t.remote.id == id));
+        if !selected_valid {
+            self.selected_token_id = self.tokens.first().map(|t| t.remote.id);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -126,6 +269,9 @@ pub struct AccountState {
 
     pub domains: BTreeMap<String, DomainState>,
     pub active_domain: Option<String>,
+
+    pub view_mode: AccountViewMode,
+    pub token_manager: TokenManagerState,
 }
 
 impl Drop for AccountState {
@@ -151,6 +297,8 @@ impl AccountState {
             error: None,
             domains: BTreeMap::new(),
             active_domain: None,
+            view_mode: AccountViewMode::Zones,
+            token_manager: TokenManagerState::new(),
         }
     }
 
@@ -168,6 +316,8 @@ impl AccountState {
             error: None,
             domains: BTreeMap::new(),
             active_domain: None,
+            view_mode: AccountViewMode::Zones,
+            token_manager: TokenManagerState::new(),
         }
     }
 
@@ -180,7 +330,11 @@ impl AccountState {
     }
 
     pub fn is_active_busy(&self) -> bool {
-        self.is_account_busy() || self.active_domain().is_some_and(|d| d.loading)
+        self.is_account_busy()
+            || match self.view_mode {
+                AccountViewMode::Zones => self.active_domain().is_some_and(|d| d.loading),
+                AccountViewMode::Tokens => self.token_manager.is_busy(),
+            }
     }
 
     pub fn active_domain(&self) -> Option<&DomainState> {
@@ -194,7 +348,7 @@ impl AccountState {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.domains.values().any(DomainState::is_dirty)
+        self.domains.values().any(DomainState::is_dirty) || self.token_manager.is_dirty()
     }
 
     pub fn dirty_domain_count(&self) -> usize {
@@ -202,7 +356,11 @@ impl AccountState {
     }
 
     pub fn pending_changes(&self) -> usize {
-        self.domains.values().map(DomainState::pending_changes).sum()
+        self.domains
+            .values()
+            .map(DomainState::pending_changes)
+            .sum::<usize>()
+            + self.token_manager.pending_changes()
     }
 
     /// Merges fresh deSEC domain summaries into `self.domains` without discarding

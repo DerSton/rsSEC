@@ -1,17 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, RichText};
+use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendEvent, BackendHandle};
 use crate::model::{DomainSummary, RrsetKey, ZoneRow, ZoneState};
-use crate::state::{AccountState, ConnectionState, DomainState};
+use crate::state::{
+    AccountState, AccountViewMode, ConnectionState, DomainState, TokenEntry, TokenManagerState,
+};
 use crate::token::{self, AccountSource, StoredAccount, StoredAccounts};
+use crate::token_model::TokenPolicyState;
 use crate::ui::accounts_modal::{
     AccountListItem, AccountsModal, AccountsModalAction, render_accounts_modal,
 };
 use crate::ui::editor_modal::{EditorOutcome, RecordEditorModal, render_editor_modal};
 use crate::ui::modals::{ReviewModalAction, render_about_modal, render_review_modal};
 use crate::ui::theme::{color_added, color_deleted, color_modified};
+use crate::ui::token_modals::{
+    CreateTokenAction, CreateTokenModal, CreatedTokenSecretModal, render_create_token_modal,
+    render_created_secret_modal,
+};
+use crate::ui::tokens_view::render_tokens_view;
 use crate::ui::zone_table::render_zone_table;
 
 struct PendingAddAccount {
@@ -29,8 +38,16 @@ impl Drop for PendingAddAccount {
 
 #[derive(Debug, Clone)]
 enum ConfirmDiscard {
-    RefreshDomain { account_id: String, domain: String },
+    RefreshDomain {
+        account_id: String,
+        domain: String,
+    },
     RemoveAccount(String),
+    DeleteToken {
+        account_id: String,
+        token_id: Uuid,
+        token_name: String,
+    },
     CloseApp,
 }
 
@@ -43,6 +60,8 @@ pub struct DesecApp {
 
     accounts_modal: Option<AccountsModal>,
     editor_modal: Option<RecordEditorModal>,
+    create_token_modal: Option<CreateTokenModal>,
+    created_secret_modal: Option<CreatedTokenSecretModal>,
     show_review_modal: bool,
     show_about_modal: bool,
     confirm_discard: Option<ConfirmDiscard>,
@@ -73,11 +92,7 @@ impl DesecApp {
             // Only compare against the active account's secret (if any) to avoid triggering
             // OS keyring prompts for every inactive account on startup.
             let matches_active = initial_active.as_deref().is_some_and(|id| {
-                token::load_account_secret(id)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(env_token.as_str())
+                token::load_account_secret(id).ok().flatten().as_deref() == Some(env_token.as_str())
             });
             if !matches_active {
                 accounts.push(AccountState::from_env(env_token));
@@ -102,6 +117,8 @@ impl DesecApp {
             keyring_unloaded,
             accounts_modal,
             editor_modal: None,
+            create_token_modal: None,
+            created_secret_modal: None,
             show_review_modal: false,
             show_about_modal: false,
             confirm_discard: None,
@@ -119,6 +136,8 @@ impl DesecApp {
     fn has_open_modal(&self) -> bool {
         self.accounts_modal.is_some()
             || self.editor_modal.is_some()
+            || self.create_token_modal.is_some()
+            || self.created_secret_modal.is_some()
             || self.show_review_modal
             || self.show_about_modal
             || self.confirm_discard.is_some()
@@ -139,11 +158,18 @@ impl DesecApp {
     }
 
     fn is_active_view_blocked(&self) -> bool {
-        self.has_open_modal() || self.active_account().is_some_and(AccountState::is_active_busy)
+        self.has_open_modal()
+            || self
+                .active_account()
+                .is_some_and(AccountState::is_active_busy)
     }
 
     fn total_pending_changes(&self) -> (usize, usize) {
-        let changes: usize = self.accounts.iter().map(AccountState::pending_changes).sum();
+        let changes: usize = self
+            .accounts
+            .iter()
+            .map(AccountState::pending_changes)
+            .sum();
         let domains: usize = self
             .accounts
             .iter()
@@ -195,7 +221,11 @@ impl DesecApp {
         let _ = self.persist_keyring_index();
 
         let needs_connect = self.accounts.iter().any(|a| {
-            a.id == id && matches!(a.connection, ConnectionState::Idle | ConnectionState::Failed)
+            a.id == id
+                && matches!(
+                    a.connection,
+                    ConnectionState::Idle | ConnectionState::Failed
+                )
         });
         if needs_connect {
             self.connect_account(id);
@@ -335,6 +365,85 @@ impl DesecApp {
             account_id: account_id.to_owned(),
             domain: domain.to_owned(),
             minimum_ttl,
+        });
+    }
+
+    fn request_fetch_tokens(&mut self, account_id: &str) {
+        let Some(acc) = self.account_mut(account_id) else {
+            return;
+        };
+        if !acc.is_connected() || acc.token_manager.loading {
+            return;
+        }
+        acc.token_manager.loading = true;
+        acc.token_manager.permission_denied = false;
+        acc.token_manager.error = None;
+        self.backend.send(BackendCommand::FetchTokens {
+            account_id: account_id.to_owned(),
+        });
+    }
+
+    fn request_fetch_token_policies(&mut self, account_id: &str, token_id: Uuid) {
+        let Some(acc) = self.account_mut(account_id) else {
+            return;
+        };
+        let Some(entry) = acc.token_manager.entry_mut(token_id) else {
+            return;
+        };
+        if entry.loading_policies {
+            return;
+        }
+        entry.loading_policies = true;
+        entry.error = None;
+        self.backend.send(BackendCommand::FetchTokenPolicies {
+            account_id: account_id.to_owned(),
+            token_id,
+        });
+    }
+
+    fn request_save_token(&mut self, account_id: &str, token_id: Uuid) {
+        let Some(acc) = self.account_mut(account_id) else {
+            return;
+        };
+        let Some(entry) = acc.token_manager.entry_mut(token_id) else {
+            return;
+        };
+
+        let token_update = match entry.draft.build_patch(&entry.remote) {
+            Ok(upd) => upd,
+            Err(err) => {
+                entry.error = Some(err);
+                return;
+            }
+        };
+
+        let policy_ops = match &entry.policies {
+            Some(pol) => match pol.build_api_ops(entry.draft.auto_policy) {
+                Ok(ops) => ops,
+                Err(err) => {
+                    entry.error = Some(err);
+                    return;
+                }
+            },
+            None => Vec::new(),
+        };
+
+        if token_update.is_none() && policy_ops.is_empty() {
+            entry.error = None;
+            return;
+        }
+
+        // If enabling auto_policy, ensure policies (including Deny-by-default) are applied first.
+        let policies_first = entry.draft.auto_policy && !entry.remote.auto_policy;
+
+        entry.saving = true;
+        entry.error = None;
+        self.backend.send(BackendCommand::SaveTokenAndPolicies {
+            account_id: account_id.to_owned(),
+            token_id,
+            token_update,
+            policy_ops,
+            policies_first,
         });
     }
 
@@ -537,6 +646,140 @@ impl DesecApp {
                     }
                 }
 
+                BackendEvent::TokensLoaded { account_id, tokens } => {
+                    let fetch_policies_for = if let Some(acc) = self.account_mut(&account_id) {
+                        acc.token_manager.sync_tokens(tokens);
+                        acc.token_manager
+                            .selected()
+                            .filter(|e| e.policies.is_none() && !e.loading_policies)
+                            .map(|e| e.remote.id)
+                    } else {
+                        None
+                    };
+                    if let Some(token_id) = fetch_policies_for {
+                        self.request_fetch_token_policies(&account_id, token_id);
+                    }
+                }
+
+                BackendEvent::TokensPermissionDenied { account_id } => {
+                    if let Some(acc) = self.account_mut(&account_id) {
+                        acc.token_manager.loading = false;
+                        acc.token_manager.creating = false;
+                        acc.token_manager.permission_denied = true;
+                        acc.token_manager.error = None;
+                    }
+                    if let Some(modal) = &mut self.create_token_modal {
+                        modal.creating = false;
+                        modal.error = Some(
+                            "Permission denied (HTTP 403): token lacks perm_manage_tokens."
+                                .to_owned(),
+                        );
+                    }
+                }
+
+                BackendEvent::TokenPoliciesLoaded {
+                    account_id,
+                    token_id,
+                    policies,
+                } => {
+                    if let Some(acc) = self.account_mut(&account_id)
+                        && let Some(entry) = acc.token_manager.entry_mut(token_id)
+                    {
+                        entry.policies = Some(TokenPolicyState::from_remote(policies));
+                        entry.loading_policies = false;
+                        entry.error = None;
+                    }
+                }
+
+                BackendEvent::TokenCreated {
+                    account_id,
+                    token,
+                    secret,
+                    policies,
+                    warning,
+                } => {
+                    let token_id = token.id;
+                    let token_name = token.name.clone();
+                    if let Some(acc) = self.account_mut(&account_id) {
+                        acc.token_manager.creating = false;
+                        let mut entry = TokenEntry::from_info(token);
+                        entry.policies = Some(TokenPolicyState::from_remote(policies));
+                        entry.error = warning;
+                        acc.token_manager.tokens.insert(0, entry);
+                        acc.token_manager.selected_token_id = Some(token_id);
+                        acc.token_manager.loaded = true;
+                    }
+                    self.create_token_modal = None;
+                    if let Some(secret) = secret {
+                        self.created_secret_modal = Some(CreatedTokenSecretModal {
+                            token_name,
+                            secret,
+                            copied: false,
+                        });
+                    }
+                }
+
+                BackendEvent::TokenSaved {
+                    account_id,
+                    token,
+                    policies,
+                } => {
+                    if let Some(acc) = self.account_mut(&account_id)
+                        && let Some(entry) = acc.token_manager.entry_mut(token.id)
+                    {
+                        entry.apply_saved(token, policies);
+                    }
+                }
+
+                BackendEvent::TokenDeleted {
+                    account_id,
+                    token_id,
+                } => {
+                    let fetch_next = if let Some(acc) = self.account_mut(&account_id) {
+                        acc.token_manager.tokens.retain(|t| t.remote.id != token_id);
+                        if acc.token_manager.selected_token_id == Some(token_id) {
+                            acc.token_manager.selected_token_id =
+                                acc.token_manager.tokens.first().map(|t| t.remote.id);
+                        }
+                        acc.token_manager
+                            .selected()
+                            .filter(|e| e.policies.is_none() && !e.loading_policies)
+                            .map(|e| e.remote.id)
+                    } else {
+                        None
+                    };
+                    if let Some(next_id) = fetch_next {
+                        self.request_fetch_token_policies(&account_id, next_id);
+                    }
+                }
+
+                BackendEvent::TokenError {
+                    account_id,
+                    token_id,
+                    context,
+                    message,
+                } => {
+                    if let Some(modal) = &mut self.create_token_modal
+                        && modal.creating
+                    {
+                        modal.creating = false;
+                        modal.error = Some(format!("{context}: {message}"));
+                    }
+                    if let Some(acc) = self.account_mut(&account_id) {
+                        acc.token_manager.loading = false;
+                        acc.token_manager.creating = false;
+                        if let Some(tid) = token_id
+                            && let Some(entry) = acc.token_manager.entry_mut(tid)
+                        {
+                            entry.loading_policies = false;
+                            entry.saving = false;
+                            entry.error = Some(format!("{context}: {message}"));
+                        } else {
+                            acc.token_manager.error = Some(format!("{context}: {message}"));
+                        }
+                    }
+                }
+
                 BackendEvent::Error {
                     account_id,
                     domain,
@@ -651,6 +894,8 @@ impl DesecApp {
                 error: keyring_warning,
                 domains: BTreeMap::new(),
                 active_domain: None,
+                view_mode: AccountViewMode::Zones,
+                token_manager: TokenManagerState::new(),
             };
             acc.sync_domains(domains);
             let first_domain = acc.active_domain.clone();
@@ -816,70 +1061,205 @@ impl DesecApp {
         let modal_open = self.has_open_modal();
         let active_id = self.active_account_id.clone();
 
-        let (connected, account_busy, domain_items, active_domain, active_loading, summary, has_zone) =
-            match self.active_account() {
-                Some(acc) => {
-                    let items: Vec<(String, usize)> = acc
-                        .domains
-                        .values()
-                        .map(|d| (d.name.clone(), d.pending_changes()))
-                        .collect();
-                    let active_dom = acc.active_domain();
-                    let summary = active_dom
-                        .and_then(|d| d.zone.as_ref())
-                        .map(ZoneState::summary)
-                        .unwrap_or_default();
-                    (
-                        acc.is_connected(),
-                        acc.is_account_busy(),
-                        items,
-                        acc.active_domain.clone(),
-                        active_dom.is_some_and(|d| d.loading),
-                        summary,
-                        active_dom.is_some_and(|d| d.zone.is_some()),
-                    )
-                }
-                None => (false, false, Vec::new(), None, false, Default::default(), false),
-            };
+        let (
+            connected,
+            account_busy,
+            view_mode,
+            token_pending,
+            domain_items,
+            active_domain,
+            active_loading,
+            summary,
+            has_zone,
+            token_items,
+            selected_token_id,
+            selected_token_name,
+            selected_token_dirty,
+            selected_token_pending,
+            tokens_busy,
+            tokens_denied,
+        ) = match self.active_account() {
+            Some(acc) => {
+                let items: Vec<(String, usize)> = acc
+                    .domains
+                    .values()
+                    .map(|d| (d.name.clone(), d.pending_changes()))
+                    .collect();
+                let active_dom = acc.active_domain();
+                let summary = active_dom
+                    .and_then(|d| d.zone.as_ref())
+                    .map(ZoneState::summary)
+                    .unwrap_or_default();
+                let tok_items: Vec<(Uuid, String, usize)> = acc
+                    .token_manager
+                    .tokens
+                    .iter()
+                    .map(|t| {
+                        let name = if t.draft.name.trim().is_empty() {
+                            "(unnamed)".to_owned()
+                        } else {
+                            t.draft.name.trim().to_owned()
+                        };
+                        (t.remote.id, name, t.pending_changes())
+                    })
+                    .collect();
+                let sel_tok = acc.token_manager.selected();
+                let sel_tok_name = sel_tok.map(|t| {
+                    if t.draft.name.trim().is_empty() {
+                        "(unnamed)".to_owned()
+                    } else {
+                        t.draft.name.trim().to_owned()
+                    }
+                });
+                (
+                    acc.is_connected(),
+                    acc.is_account_busy(),
+                    acc.view_mode,
+                    acc.token_manager.pending_changes(),
+                    items,
+                    acc.active_domain.clone(),
+                    active_dom.is_some_and(|d| d.loading),
+                    summary,
+                    active_dom.is_some_and(|d| d.zone.is_some()),
+                    tok_items,
+                    acc.token_manager.selected_token_id,
+                    sel_tok_name,
+                    sel_tok.is_some_and(TokenEntry::is_dirty),
+                    sel_tok.map_or(0, TokenEntry::pending_changes),
+                    acc.token_manager.is_busy(),
+                    acc.token_manager.permission_denied,
+                )
+            }
+            None => (
+                false,
+                false,
+                AccountViewMode::Zones,
+                0,
+                Vec::new(),
+                None,
+                false,
+                Default::default(),
+                false,
+                Vec::new(),
+                None,
+                None,
+                false,
+                0,
+                false,
+                false,
+            ),
+        };
 
         let can_switch_domain = connected && !modal_open && !account_busy;
         let can_act_on_zone = can_switch_domain && !active_loading;
+        let can_act_on_tokens = can_switch_domain && !tokens_busy && !tokens_denied;
 
+        let mut switch_view_mode: Option<AccountViewMode> = None;
         let mut switched_to: Option<String> = None;
         let mut refresh_clicked = false;
         let mut discard_clicked = false;
 
+        let mut selected_token_changed: Option<Uuid> = None;
+        let mut refresh_tokens_clicked = false;
+        let mut new_token_clicked = false;
+        let mut save_token_clicked = false;
+        let mut discard_token_clicked = false;
+        let mut delete_token_clicked = false;
+
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Zone");
-
-                let current_label = active_domain.as_deref().unwrap_or("None").to_owned();
-
                 ui.add_enabled_ui(can_switch_domain, |ui| {
-                    egui::ComboBox::from_id_salt("domain_selector")
-                        .selected_text(&current_label)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            for (name, pending) in &domain_items {
-                                let selected = active_domain.as_deref() == Some(name.as_str());
-                                let label = if *pending > 0 {
-                                    RichText::new(format!("{name} [{pending}]"))
-                                        .color(color_modified(ui))
-                                } else {
-                                    RichText::new(name)
-                                };
-                                if ui.selectable_label(selected, label).clicked() && !selected {
-                                    switched_to = Some(name.clone());
-                                }
-                            }
-                        });
+                    if ui
+                        .selectable_label(view_mode == AccountViewMode::Zones, "Zones")
+                        .clicked()
+                        && view_mode != AccountViewMode::Zones
+                    {
+                        switch_view_mode = Some(AccountViewMode::Zones);
+                    }
+                    let tokens_label = if token_pending > 0 {
+                        RichText::new(format!("Tokens [{token_pending}]")).color(color_modified(ui))
+                    } else {
+                        RichText::new("Tokens")
+                    };
+                    if ui
+                        .selectable_label(view_mode == AccountViewMode::Tokens, tokens_label)
+                        .clicked()
+                        && view_mode != AccountViewMode::Tokens
+                    {
+                        switch_view_mode = Some(AccountViewMode::Tokens);
+                    }
                 });
 
-                if ui
-                    .add_enabled(can_act_on_zone, egui::Button::new("Fetch"))
-                    .clicked()
-                {
-                    refresh_clicked = true;
+                ui.separator();
+
+                if view_mode == AccountViewMode::Zones {
+                    ui.label("Zone");
+
+                    let current_label = active_domain.as_deref().unwrap_or("None").to_owned();
+
+                    ui.add_enabled_ui(can_switch_domain, |ui| {
+                        egui::ComboBox::from_id_salt("domain_selector")
+                            .selected_text(&current_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (name, pending) in &domain_items {
+                                    let selected = active_domain.as_deref() == Some(name.as_str());
+                                    let label = if *pending > 0 {
+                                        RichText::new(format!("{name} [{pending}]"))
+                                            .color(color_modified(ui))
+                                    } else {
+                                        RichText::new(name)
+                                    };
+                                    if ui.selectable_label(selected, label).clicked() && !selected {
+                                        switched_to = Some(name.clone());
+                                    }
+                                }
+                            });
+                    });
+
+                    if ui
+                        .add_enabled(can_act_on_zone, egui::Button::new("Fetch"))
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                } else {
+                    ui.label("Token");
+
+                    let current_tok_label = selected_token_name.as_deref().unwrap_or("None");
+                    ui.add_enabled_ui(can_act_on_tokens, |ui| {
+                        egui::ComboBox::from_id_salt("token_selector")
+                            .selected_text(current_tok_label)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for (id, name, pending) in &token_items {
+                                    let selected = selected_token_id == Some(*id);
+                                    let label = if *pending > 0 {
+                                        RichText::new(format!("{name} [{pending}]"))
+                                            .color(color_modified(ui))
+                                    } else {
+                                        RichText::new(name)
+                                    };
+                                    if ui.selectable_label(selected, label).clicked() && !selected {
+                                        selected_token_changed = Some(*id);
+                                    }
+                                }
+                            });
+
+                        if ui.button("Fetch").clicked() {
+                            refresh_tokens_clicked = true;
+                        }
+                        if ui.button("New").clicked() {
+                            new_token_clicked = true;
+                        }
+                        if selected_token_id.is_some()
+                            && ui
+                                .button(RichText::new("Delete").color(color_deleted(ui)))
+                                .clicked()
+                        {
+                            delete_token_clicked = true;
+                        }
+                    });
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -896,48 +1276,81 @@ impl DesecApp {
                         self.accounts_modal = Some(AccountsModal::new());
                     }
 
-                    let dirty = !summary.is_empty();
+                    if view_mode == AccountViewMode::Zones {
+                        let dirty = !summary.is_empty();
 
-                    ui.add_enabled_ui(dirty && can_act_on_zone, |ui| {
-                        if ui.button("Apply").clicked() {
-                            self.show_review_modal = true;
-                        }
-                        if ui.button("Discard").clicked() {
-                            discard_clicked = true;
-                        }
-                    });
+                        ui.add_enabled_ui(dirty && can_act_on_zone, |ui| {
+                            if ui.button("Apply").clicked() {
+                                self.show_review_modal = true;
+                            }
+                            if ui.button("Discard").clicked() {
+                                discard_clicked = true;
+                            }
+                        });
 
-                    if dirty {
-                        if summary.deleted > 0 {
-                            ui.label(
-                                RichText::new(format!("-{}", summary.deleted))
-                                    .color(color_deleted(ui))
-                                    .strong(),
-                            );
+                        if dirty {
+                            if summary.deleted > 0 {
+                                ui.label(
+                                    RichText::new(format!("-{}", summary.deleted))
+                                        .color(color_deleted(ui))
+                                        .strong(),
+                                );
+                            }
+                            if summary.modified > 0 {
+                                ui.label(
+                                    RichText::new(format!("~{}", summary.modified))
+                                        .color(color_modified(ui))
+                                        .strong(),
+                                );
+                            }
+                            if summary.added > 0 {
+                                ui.label(
+                                    RichText::new(format!("+{}", summary.added))
+                                        .color(color_added(ui))
+                                        .strong(),
+                                );
+                            }
+                        } else if has_zone {
+                            ui.label("Synced");
                         }
-                        if summary.modified > 0 {
+                    } else if selected_token_id.is_some() {
+                        ui.add_enabled_ui(selected_token_dirty && can_act_on_tokens, |ui| {
+                            if ui.button("Save").clicked() {
+                                save_token_clicked = true;
+                            }
+                            if ui.button("Discard").clicked() {
+                                discard_token_clicked = true;
+                            }
+                        });
+
+                        if selected_token_dirty {
                             ui.label(
-                                RichText::new(format!("~{}", summary.modified))
+                                RichText::new(format!("~{selected_token_pending}"))
                                     .color(color_modified(ui))
                                     .strong(),
                             );
+                        } else {
+                            ui.label("Synced");
                         }
-                        if summary.added > 0 {
-                            ui.label(
-                                RichText::new(format!("+{}", summary.added))
-                                    .color(color_added(ui))
-                                    .strong(),
-                            );
-                        }
-                    } else if has_zone {
-                        ui.label("Synced");
                     }
                 });
             });
         });
 
         if let Some(account_id) = active_id {
-            if let Some(domain) = switched_to {
+            if let Some(new_mode) = switch_view_mode {
+                let needs_fetch_tokens = if let Some(acc) = self.account_mut(&account_id) {
+                    acc.view_mode = new_mode;
+                    new_mode == AccountViewMode::Tokens
+                        && !acc.token_manager.loaded
+                        && !acc.token_manager.loading
+                } else {
+                    false
+                };
+                if needs_fetch_tokens {
+                    self.request_fetch_tokens(&account_id);
+                }
+            } else if let Some(domain) = switched_to {
                 self.select_domain(&account_id, domain);
             } else if refresh_clicked {
                 self.request_refresh_active(&account_id);
@@ -947,6 +1360,39 @@ impl DesecApp {
                 && let Some(zone) = &mut dom.zone
             {
                 zone.discard_all();
+            } else if let Some(tid) = selected_token_changed {
+                let needs_fetch = if let Some(acc) = self.account_mut(&account_id) {
+                    acc.token_manager.selected_token_id = Some(tid);
+                    acc.token_manager
+                        .selected()
+                        .is_some_and(|e| e.policies.is_none() && !e.loading_policies)
+                } else {
+                    false
+                };
+                if needs_fetch {
+                    self.request_fetch_token_policies(&account_id, tid);
+                }
+            } else if refresh_tokens_clicked {
+                self.request_fetch_tokens(&account_id);
+            } else if new_token_clicked {
+                self.create_token_modal = Some(CreateTokenModal::new());
+            } else if save_token_clicked && let Some(tid) = selected_token_id {
+                self.request_save_token(&account_id, tid);
+            } else if discard_token_clicked
+                && let Some(tid) = selected_token_id
+                && let Some(acc) = self.account_mut(&account_id)
+                && let Some(entry) = acc.token_manager.entry_mut(tid)
+            {
+                entry.discard_changes();
+            } else if delete_token_clicked
+                && let Some(tid) = selected_token_id
+                && let Some(name) = selected_token_name
+            {
+                self.confirm_discard = Some(ConfirmDiscard::DeleteToken {
+                    account_id,
+                    token_id: tid,
+                    token_name: name,
+                });
             }
         }
     }
@@ -954,6 +1400,30 @@ impl DesecApp {
     fn render_bottom_bar(&mut self, ui: &mut egui::Ui) {
         let mut dismiss_error = false;
         let (error_banner, busy_label, status_message, min_ttl) = match self.active_account() {
+            Some(acc) if acc.view_mode == AccountViewMode::Tokens => {
+                let error = acc
+                    .token_manager
+                    .error
+                    .clone()
+                    .or_else(|| acc.error.clone());
+                let busy = acc.busy_label.clone().or_else(|| {
+                    if acc.token_manager.loading {
+                        Some("Loading tokens...".to_owned())
+                    } else if acc.token_manager.creating {
+                        Some("Creating token...".to_owned())
+                    } else {
+                        None
+                    }
+                });
+                let status = if acc.token_manager.permission_denied {
+                    "Missing perm_manage_tokens permission".to_owned()
+                } else if acc.token_manager.loaded {
+                    format!("{} token(s)", acc.token_manager.tokens.len())
+                } else {
+                    acc.status_message.clone()
+                };
+                (error, busy, status, None)
+            }
             Some(acc) => {
                 let dom = acc.active_domain();
                 let error = dom
@@ -1004,7 +1474,9 @@ impl DesecApp {
         });
 
         if dismiss_error && let Some(acc) = self.active_account_mut() {
-            if let Some(dom) = acc.active_domain_mut()
+            if acc.view_mode == AccountViewMode::Tokens && acc.token_manager.error.is_some() {
+                acc.token_manager.error = None;
+            } else if let Some(dom) = acc.active_domain_mut()
                 && dom.error.is_some()
             {
                 dom.error = None;
@@ -1019,6 +1491,7 @@ impl DesecApp {
         let mut open_editor: Option<RecordEditorModal> = None;
         let mut retry_account_id: Option<String> = None;
         let mut retry_domain: Option<(String, String)> = None;
+        let mut tokens_action: Option<(String, crate::ui::tokens_view::TokensViewAction)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(acc) = self.active_account_mut() else {
@@ -1048,6 +1521,14 @@ impl DesecApp {
             }
 
             let acc_id = acc.id.clone();
+
+            if acc.view_mode == AccountViewMode::Tokens {
+                let account_domains: Vec<String> = acc.domains.keys().cloned().collect();
+                let act = render_tokens_view(ui, &mut acc.token_manager, &account_domains, blocked);
+                tokens_action = Some((acc_id, act));
+                return;
+            }
+
             let Some(dom) = acc.active_domain_mut() else {
                 ui.centered_and_justified(|ui| {
                     ui.label("No zone selected.");
@@ -1135,6 +1616,11 @@ impl DesecApp {
         if let Some((acc_id, domain)) = retry_domain {
             self.request_fetch_zone(&acc_id, &domain);
         }
+        if let Some((acc_id, act)) = tokens_action
+            && act.retry_fetch
+        {
+            self.request_fetch_tokens(&acc_id);
+        }
     }
 
     fn render_modals(&mut self, ctx: &egui::Context) {
@@ -1154,12 +1640,7 @@ impl DesecApp {
                 })
                 .collect();
 
-            match render_accounts_modal(
-                ctx,
-                &mut modal,
-                &items,
-                self.confirm_discard.is_some(),
-            ) {
+            match render_accounts_modal(ctx, &mut modal, &items, self.confirm_discard.is_some()) {
                 AccountsModalAction::None => {
                     self.accounts_modal = Some(modal);
                 }
@@ -1274,6 +1755,12 @@ impl DesecApp {
                         "Discard",
                     )
                 }
+                ConfirmDiscard::DeleteToken { token_name, .. } => (
+                    format!(
+                        "Permanently delete token '{token_name}' on deSEC? Any client using this token will lose access immediately."
+                    ),
+                    "Delete Token",
+                ),
                 ConfirmDiscard::CloseApp => {
                     let (changes, domains) = self.total_pending_changes();
                     (
@@ -1285,7 +1772,12 @@ impl DesecApp {
                 }
             };
 
-            egui::Window::new("Discard Local Changes?")
+            let dialog_title = match &pending {
+                ConfirmDiscard::DeleteToken { .. } => "Delete API Token?",
+                _ => "Discard Local Changes?",
+            };
+
+            egui::Window::new(dialog_title)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -1312,6 +1804,16 @@ impl DesecApp {
                     ConfirmDiscard::RemoveAccount(account_id) => {
                         self.remove_account_now(&account_id);
                     }
+                    ConfirmDiscard::DeleteToken {
+                        account_id,
+                        token_id,
+                        ..
+                    } => {
+                        self.backend.send(BackendCommand::DeleteToken {
+                            account_id,
+                            token_id,
+                        });
+                    }
                     ConfirmDiscard::CloseApp => {
                         self.allowed_to_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1320,6 +1822,41 @@ impl DesecApp {
             } else if cancel {
                 self.confirm_discard = None;
             }
+        }
+
+        if self.confirm_discard.is_none()
+            && let Some(mut modal) = self.create_token_modal.take()
+        {
+            match render_create_token_modal(ctx, &mut modal) {
+                CreateTokenAction::None => {
+                    self.create_token_modal = Some(modal);
+                }
+                CreateTokenAction::Create {
+                    update,
+                    initial_policies,
+                } => {
+                    modal.creating = true;
+                    self.create_token_modal = Some(modal);
+                    if let Some(account_id) = self.active_account_id.clone() {
+                        if let Some(acc) = self.account_mut(&account_id) {
+                            acc.token_manager.creating = true;
+                        }
+                        self.backend.send(BackendCommand::CreateToken {
+                            account_id,
+                            update,
+                            initial_policies,
+                        });
+                    }
+                }
+                CreateTokenAction::Cancel => {}
+            }
+        }
+
+        if self.confirm_discard.is_none()
+            && let Some(mut modal) = self.created_secret_modal.take()
+            && !render_created_secret_modal(ctx, &mut modal)
+        {
+            self.created_secret_modal = Some(modal);
         }
 
         if self.confirm_discard.is_none() && self.show_about_modal && render_about_modal(ctx) {
@@ -1385,11 +1922,9 @@ fn render_bulk_bar(ui: &mut egui::Ui, dom: &mut DomainState, blocked: bool) {
             ui.separator();
 
             ui.label("TTL");
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut dom.bulk_ttl_input).desired_width(78.0),
-            );
-            let enter_pressed =
-                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut dom.bulk_ttl_input).desired_width(78.0));
+            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
             if ui.button("Set TTL").clicked() || enter_pressed {
                 match dom.bulk_ttl_input.trim().parse::<u32>() {
