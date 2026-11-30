@@ -11,31 +11,13 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  release:
     if: github.event_name == 'push' || startsWith(github.event.release.tag_name, 'v')
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            bin: rssec
-            asset: rssec-linux-x86_64
-            formats: deb,appimage
-          - os: windows-latest
-            bin: rssec.exe
-            asset: rssec-windows-x86_64.exe
-            formats: nsis,wix
-          - os: macos-latest
-            bin: rssec
-            asset: rssec-macos-arm64
-            formats: dmg
-
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -45,39 +27,20 @@ jobs:
           shared-key: "release"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-packager
-        if: github.event_name == 'release'
-        run: cargo install cargo-packager --locked
-
       - name: Build release binary
         env:
           APP_VERSION: ${{ github.event.release.tag_name }}
         run: cargo build --release --locked
 
-      - name: Package installers
+      - name: Package deb & AppImage
         if: github.event_name == 'release'
         run: |
-          cargo packager --release --formats ${{ matrix.formats }}
-          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
-        shell: bash
+          cargo install cargo-packager --locked
+          cargo packager --release
+          cp target/release/rssec dist/rssec-linux-x86_64
 
-      - if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.asset }}
-          path: dist/*
-
-  upload:
-    needs: build
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Attach binaries to release
+      - name: Upload release assets
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dist/* --repo "${{ github.repository }}" --clobber
