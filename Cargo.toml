@@ -24,3 +24,15 @@ uuid = "1.29.3"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+[package.metadata.packager]
+product-name = "rsSEC"
+identifier = "io.github.derston.rssec"
+authors = ["DerSton"]
+category = "DeveloperTool"
+out-dir = "dist"
+icons = ["assets/rsSEC.png"]
+
+[[package.metadata.packager.binaries]]
+path = "rssec"
+main = true
