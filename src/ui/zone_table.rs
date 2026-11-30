@@ -3,7 +3,105 @@ use std::collections::BTreeSet;
 use eframe::egui::{self, RichText, Stroke, Ui};
 
 use crate::model::{RowStatus, RrsetKey, ValueDiffKind, ZoneRow};
+use crate::state::DomainState;
+use crate::ui::editor_modal::RecordEditorModal;
 use crate::ui::theme::{color_added, color_deleted, color_modified, status_color};
+
+pub fn render_filter_bar(
+    ui: &mut Ui,
+    dom: &mut DomainState,
+    available_types: &[String],
+    default_ttl: u32,
+    blocked: bool,
+) -> Option<RecordEditorModal> {
+    let mut new_editor = None;
+
+    ui.add_enabled_ui(!blocked, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut dom.search_query)
+                    .hint_text("Search")
+                    .desired_width(240.0),
+            );
+
+            egui::ComboBox::from_id_salt("type_filter")
+                .selected_text(&dom.type_filter)
+                .width(115.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut dom.type_filter, "All".to_owned(), "All");
+                    for rtype in available_types {
+                        ui.selectable_value(&mut dom.type_filter, rtype.clone(), rtype);
+                    }
+                });
+
+            ui.checkbox(&mut dom.changes_only, "Modified only");
+
+            let has_active_filter =
+                !dom.search_query.is_empty() || dom.type_filter != "All" || dom.changes_only;
+            if has_active_filter && ui.button("Reset").clicked() {
+                dom.search_query.clear();
+                dom.type_filter = "All".to_owned();
+                dom.changes_only = false;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("New Record").clicked() {
+                    let initial_type =
+                        (dom.type_filter != "All").then_some(dom.type_filter.as_str());
+                    new_editor = Some(RecordEditorModal::new_empty(default_ttl, initial_type));
+                }
+            });
+        });
+    });
+
+    new_editor
+}
+
+pub fn render_bulk_bar(ui: &mut Ui, dom: &mut DomainState, blocked: bool) {
+    ui.add_enabled_ui(!blocked, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(format!("{} selected", dom.selected_keys.len()));
+            ui.separator();
+
+            ui.label("TTL");
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut dom.bulk_ttl_input).desired_width(78.0));
+            let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if ui.button("Set TTL").clicked() || enter_pressed {
+                match dom.bulk_ttl_input.trim().parse::<u32>() {
+                    Ok(ttl) => {
+                        if let Some(zone) = &mut dom.zone {
+                            match zone.set_ttl_bulk(&dom.selected_keys, ttl) {
+                                Ok(_) => dom.error = None,
+                                Err(err) => dom.error = Some(err),
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        dom.error = Some("Invalid bulk TTL.".to_owned());
+                    }
+                }
+            }
+
+            ui.separator();
+            if ui.button("Delete Selected").clicked()
+                && let Some(zone) = &mut dom.zone
+            {
+                zone.delete_bulk_local(&dom.selected_keys);
+            }
+            if ui.button("Revert Selected").clicked()
+                && let Some(zone) = &mut dom.zone
+            {
+                zone.revert_bulk(&dom.selected_keys);
+            }
+
+            if ui.button("Clear Selection").clicked() {
+                dom.selected_keys.clear();
+            }
+        });
+    });
+}
 
 #[derive(Default)]
 pub struct TableActions {

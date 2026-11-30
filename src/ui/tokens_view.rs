@@ -292,7 +292,6 @@ fn render_rules_grid(
 
 fn render_settings_section(ui: &mut Ui, entry: &mut TokenEntry) {
     ui.columns(2, |cols| {
-        // Left column: General + Expiration
         egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("General");
@@ -347,7 +346,6 @@ fn render_settings_section(ui: &mut Ui, entry: &mut TokenEntry) {
                 });
         });
 
-        // Right column: Info + Allowed Subnets
         egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Info");

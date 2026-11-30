@@ -1,4 +1,4 @@
-use desec::api::tokens::{NewTokenPolicy, TokenUpdate};
+use desec::api::tokens::TokenUpdate;
 use eframe::egui::{self, RichText};
 
 use crate::token::scrub_secret;
@@ -23,10 +23,7 @@ impl CreateTokenModal {
 
 pub enum CreateTokenAction {
     None,
-    Create {
-        update: TokenUpdate,
-        initial_policies: Vec<NewTokenPolicy>,
-    },
+    Create(TokenUpdate),
     Cancel,
 }
 
@@ -80,10 +77,7 @@ pub fn render_create_token_modal(
                             .perm_delete_domain(modal.perm_delete_domain)
                             .perm_manage_tokens(modal.perm_manage_tokens)
                             .auto_policy(modal.auto_policy);
-                        action = CreateTokenAction::Create {
-                            update,
-                            initial_policies: Vec::new(),
-                        };
+                        action = CreateTokenAction::Create(update);
                     }
                     if ui.button("Cancel").clicked() {
                         action = CreateTokenAction::Cancel;
@@ -95,7 +89,6 @@ pub fn render_create_token_modal(
     action
 }
 
-/// Modal showing a newly created token's one-time secret (scrubbed from RAM on drop).
 #[derive(Debug)]
 pub struct CreatedTokenSecretModal {
     pub token_name: String,
@@ -109,7 +102,6 @@ impl Drop for CreatedTokenSecretModal {
     }
 }
 
-/// Returns `true` when the modal should be closed.
 pub fn render_created_secret_modal(
     ctx: &egui::Context,
     modal: &mut CreatedTokenSecretModal,

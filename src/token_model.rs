@@ -9,16 +9,12 @@ use desec::{DjangoDuration, RecordType, Subname};
 use ipnet::IpNet;
 use uuid::Uuid;
 
-/// Read-only snapshot of a deSEC API or login token as returned by `GET /auth/tokens/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
     pub id: Uuid,
     pub name: String,
     pub created: String,
     pub last_used: Option<String>,
-    pub owner: String,
-    pub user_override: Option<String>,
-    pub mfa: Option<bool>,
     pub is_valid: bool,
     pub perm_create_domain: bool,
     pub perm_delete_domain: bool,

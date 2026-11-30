@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use desec::api::rrsets::{BulkPatch, Rrset};
-use desec::api::tokens::{NewTokenPolicy, Token, TokenUpdate};
+use desec::api::tokens::{Token, TokenUpdate};
 use desec::{Client, Error as DesecError, RecordType, Subname};
 use eframe::egui;
 use tokio::sync::RwLock;
@@ -52,7 +52,6 @@ pub enum BackendCommand {
     CreateToken {
         account_id: String,
         update: TokenUpdate,
-        initial_policies: Vec<NewTokenPolicy>,
     },
     SaveTokenAndPolicies {
         account_id: String,
@@ -109,7 +108,6 @@ pub enum BackendEvent {
         token: TokenInfo,
         secret: Option<String>,
         policies: Vec<PolicyRule>,
-        warning: Option<String>,
     },
     TokenSaved {
         account_id: String,
@@ -217,11 +215,9 @@ async fn worker_loop(
                     account_id,
                     token_id,
                 } => handle_fetch_token_policies(&clients, account_id, token_id).await,
-                BackendCommand::CreateToken {
-                    account_id,
-                    update,
-                    initial_policies,
-                } => handle_create_token(&clients, account_id, update, initial_policies).await,
+                BackendCommand::CreateToken { account_id, update } => {
+                    handle_create_token(&clients, account_id, update).await
+                }
                 BackendCommand::SaveTokenAndPolicies {
                     account_id,
                     token_id,
@@ -436,9 +432,6 @@ fn token_to_info(t: &Token) -> TokenInfo {
         last_used: t
             .last_used
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string()),
-        owner: t.owner.clone(),
-        user_override: t.user_override.clone(),
-        mfa: t.mfa,
         is_valid: t.is_valid,
         perm_create_domain: t.perm_create_domain,
         perm_delete_domain: t.perm_delete_domain,
@@ -447,6 +440,20 @@ fn token_to_info(t: &Token) -> TokenInfo {
         allowed_subnets: t.allowed_subnets.clone(),
         max_age_secs: t.max_age.map(|d| d.get().as_secs()),
         max_unused_secs: t.max_unused_period.map(|d| d.get().as_secs()),
+    }
+}
+
+fn token_err(
+    account_id: String,
+    token_id: Option<Uuid>,
+    context: &str,
+    message: String,
+) -> BackendEvent {
+    BackendEvent::TokenError {
+        account_id,
+        token_id,
+        context: context.to_owned(),
+        message,
     }
 }
 
@@ -518,15 +525,14 @@ async fn handle_create_token(
     clients: &ClientsMap,
     account_id: String,
     update: TokenUpdate,
-    initial_policies: Vec<NewTokenPolicy>,
 ) -> BackendEvent {
     let Some(client) = get_client(clients, &account_id).await else {
-        return BackendEvent::TokenError {
+        return token_err(
             account_id,
-            token_id: None,
-            context: "Create token".to_owned(),
-            message: "Not connected.".to_owned(),
-        };
+            None,
+            "Create token",
+            "Not connected.".to_owned(),
+        );
     };
 
     let created = match client.tokens().create(&update).await {
@@ -535,31 +541,20 @@ async fn handle_create_token(
             return BackendEvent::TokensPermissionDenied { account_id };
         }
         Err(err) => {
-            return BackendEvent::TokenError {
+            return token_err(
                 account_id,
-                token_id: None,
-                context: "Create token".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+                None,
+                "Create token",
+                format_desec_error(&err, None),
+            );
         }
     };
 
     let secret = created.token.as_ref().map(|s| s.expose().to_owned());
     let token_info = token_to_info(&created);
-
-    let mut warning = None;
-    let policies_api = client.tokens().policies(created.id);
-    for policy in &initial_policies {
-        if let Err(err) = policies_api.create(policy).await {
-            warning = Some(format!(
-                "Token was created, but applying initial policies failed: {}",
-                format_desec_error(&err, None)
-            ));
-            break;
-        }
-    }
-
-    let policies = policies_api
+    let policies = client
+        .tokens()
+        .policies(created.id)
         .list()
         .await
         .map(|list| list.iter().map(PolicyRule::from_api).collect())
@@ -570,7 +565,6 @@ async fn handle_create_token(
         token: token_info,
         secret,
         policies,
-        warning,
     }
 }
 
@@ -605,75 +599,66 @@ async fn handle_save_token_and_policies(
     policies_first: bool,
 ) -> BackendEvent {
     let Some(client) = get_client(clients, &account_id).await else {
-        return BackendEvent::TokenError {
+        return token_err(
             account_id,
-            token_id: Some(token_id),
-            context: "Save token".to_owned(),
-            message: "Not connected.".to_owned(),
-        };
+            Some(token_id),
+            "Save token",
+            "Not connected.".to_owned(),
+        );
     };
 
-    if policies_first {
-        if let Err(err) = apply_policy_ops(&client, token_id, &policy_ops).await {
-            return BackendEvent::TokenError {
-                account_id,
-                token_id: Some(token_id),
-                context: "Save policies".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+    let apply_token = async {
+        if let Some(update) = &token_update {
+            client.tokens().patch(token_id, update).await.map(|_| ())
+        } else {
+            Ok(())
         }
-        if let Some(update) = &token_update
-            && let Err(err) = client.tokens().patch(token_id, update).await
-        {
-            return BackendEvent::TokenError {
-                account_id,
-                token_id: Some(token_id),
-                context: "Save token".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+    };
+
+    let write_res: Result<(), (&str, DesecError)> = if policies_first {
+        match apply_policy_ops(&client, token_id, &policy_ops).await {
+            Ok(()) => apply_token.await.map_err(|e| ("Save token", e)),
+            Err(e) => Err(("Save policies", e)),
         }
     } else {
-        if let Some(update) = &token_update
-            && let Err(err) = client.tokens().patch(token_id, update).await
-        {
-            return BackendEvent::TokenError {
-                account_id,
-                token_id: Some(token_id),
-                context: "Save token".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+        match apply_token.await {
+            Ok(()) => apply_policy_ops(&client, token_id, &policy_ops)
+                .await
+                .map_err(|e| ("Save policies", e)),
+            Err(e) => Err(("Save token", e)),
         }
-        if let Err(err) = apply_policy_ops(&client, token_id, &policy_ops).await {
-            return BackendEvent::TokenError {
-                account_id,
-                token_id: Some(token_id),
-                context: "Save policies".to_owned(),
-                message: format_desec_error(&err, None),
-            };
-        }
+    };
+
+    if let Err((ctx, err)) = write_res {
+        return token_err(
+            account_id,
+            Some(token_id),
+            ctx,
+            format_desec_error(&err, None),
+        );
     }
 
     let token = match client.tokens().get(token_id).await {
         Ok(t) => token_to_info(&t),
         Err(err) => {
-            return BackendEvent::TokenError {
+            return token_err(
                 account_id,
-                token_id: Some(token_id),
-                context: "Refresh token".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+                Some(token_id),
+                "Refresh token",
+                format_desec_error(&err, None),
+            );
         }
     };
 
     let policies = match client.tokens().policies(token_id).list().await {
         Ok(list) => list.iter().map(PolicyRule::from_api).collect(),
         Err(err) => {
-            return BackendEvent::TokenError {
+            return token_err(
                 account_id,
-                token_id: Some(token_id),
-                context: "Refresh policies".to_owned(),
-                message: format_desec_error(&err, None),
-            };
+                Some(token_id),
+                "Refresh policies",
+                format_desec_error(&err, None),
+            );
         }
     };
 
@@ -690,12 +675,12 @@ async fn handle_delete_token(
     token_id: Uuid,
 ) -> BackendEvent {
     let Some(client) = get_client(clients, &account_id).await else {
-        return BackendEvent::TokenError {
+        return token_err(
             account_id,
-            token_id: Some(token_id),
-            context: "Delete token".to_owned(),
-            message: "Not connected.".to_owned(),
-        };
+            Some(token_id),
+            "Delete token",
+            "Not connected.".to_owned(),
+        );
     };
 
     match client.tokens().delete(token_id).await {
@@ -703,12 +688,12 @@ async fn handle_delete_token(
             account_id,
             token_id,
         },
-        Err(err) => BackendEvent::TokenError {
+        Err(err) => token_err(
             account_id,
-            token_id: Some(token_id),
-            context: "Delete token".to_owned(),
-            message: format_desec_error(&err, None),
-        },
+            Some(token_id),
+            "Delete token",
+            format_desec_error(&err, None),
+        ),
     }
 }
 
