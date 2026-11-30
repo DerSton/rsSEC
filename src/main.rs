@@ -4,6 +4,7 @@ mod model;
 mod rdata;
 mod state;
 mod token;
+mod token_model;
 mod ui;
 
 use eframe::egui;

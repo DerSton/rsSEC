@@ -219,10 +219,7 @@ impl ZoneRow {
 }
 
 /// Computes an order-insensitive diff of individual record values between cloud and local state.
-pub fn diff_records(
-    remote: Option<&RrsetData>,
-    local: Option<&RrsetData>,
-) -> Vec<RecordValueDiff> {
+pub fn diff_records(remote: Option<&RrsetData>, local: Option<&RrsetData>) -> Vec<RecordValueDiff> {
     match (remote, local) {
         (None, Some(loc)) => loc
             .records
