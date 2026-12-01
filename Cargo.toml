@@ -11,7 +11,7 @@ categories = ["gui", "network-programming"]
 [dependencies]
 base64 = "0.23.1"
 desec = "0.0.2"
-eframe = "0.37.0"
+eframe = "0.38.0"
 hex = "0.4.3"
 ipnet = "2.12.2"
 keyring = "4.2.0"
