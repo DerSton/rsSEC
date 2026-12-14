@@ -35,10 +35,9 @@ jobs:
       - name: Package AppImage
         if: github.event_name == 'release'
         run: |
-          set -euo pipefail
-          VERSION="${{ github.event.release.tag_name }}"
-          VERSION="${VERSION#v}"
-          mkdir -p dist
+          cargo install cargo-packager
+          cargo packager --release
+          cp target/release/rssec dist/rssec-linux-x86_64
 
           curl -fsSL -o linuxdeploy-x86_64.AppImage \
             https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
