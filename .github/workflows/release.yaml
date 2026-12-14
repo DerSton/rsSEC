@@ -35,7 +35,7 @@ jobs:
       - name: Package deb & AppImage
         if: github.event_name == 'release'
         run: |
-          cargo install cargo-packager --locked
+          cargo install cargo-packager
           cargo packager --release
           cp target/release/rssec dist/rssec-linux-x86_64
 
