@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=rsSEC
-Comment=Unofficial native desktop DNS zone editor for deSEC.io
-Exec=rssec
-Icon=rssec
-Categories=Network;Utility;
-Terminal=false
