@@ -35,9 +35,10 @@ jobs:
       - name: Package deb & AppImage
         if: github.event_name == 'release'
         run: |
-          cargo install cargo-packager
-          cargo packager --release
-          cp target/release/rssec dist/rssec-linux-x86_64
+          set -euo pipefail
+          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${VERSION#v}"
+          mkdir -p dist
 
       - name: Upload release assets
         if: github.event_name == 'release'
