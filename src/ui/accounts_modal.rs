@@ -141,9 +141,9 @@ pub fn render_accounts_modal(
 
     let mut action = AccountsModalAction::None;
     let title = if modal.totp.is_some() {
-        "Two-Factor Authentication"
+        "2FA"
     } else if accounts.is_empty() {
-        "Sign in to deSEC"
+        "Login"
     } else {
         "Accounts"
     };
@@ -260,8 +260,6 @@ fn render_auth_form(
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Session is kept in memory only").small().weak());
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if can_close && ui.button("Close").clicked() {
                             *action = AccountsModalAction::Close;
@@ -285,12 +283,12 @@ fn render_auth_form(
                 let token_resp = ui.add(
                     egui::TextEdit::singleline(&mut modal.token_input)
                         .password(true)
-                        .hint_text("Paste deSEC API token")
+                        .hint_text("API token")
                         .desired_width(f32::INFINITY),
                 );
                 let label_resp = ui.add(
                     egui::TextEdit::singleline(&mut modal.label_input)
-                        .hint_text("Label (optional, auto-detected)")
+                        .hint_text("Label (optional)")
                         .desired_width(f32::INFINITY),
                 );
 
@@ -304,8 +302,6 @@ fn render_auth_form(
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Token is kept in memory only").small().weak());
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if can_close && ui.button("Close").clicked() {
                             *action = AccountsModalAction::Close;
@@ -345,9 +341,8 @@ fn render_totp_step(
         return;
     };
 
-    ui.label("Enter the 6-digit code from your authenticator app.");
     ui.label(RichText::new(&totp.email).small().weak());
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     ui.add_enabled_ui(!busy, |ui| {
         if totp.devices.len() > 1 {
@@ -372,7 +367,7 @@ fn render_totp_step(
 
         let code_resp = ui.add(
             egui::TextEdit::singleline(&mut totp.code_input)
-                .hint_text("000000")
+                .hint_text("6-digit code")
                 .desired_width(f32::INFINITY),
         );
 
