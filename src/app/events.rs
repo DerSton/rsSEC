@@ -11,6 +11,10 @@ impl DesecApp {
     pub(super) fn handle_backend_events(&mut self) {
         while let Some(event) = self.backend.try_recv() {
             match event {
+                BackendEvent::TotpRequired { .. }
+                | BackendEvent::TotpError { .. }
+                | BackendEvent::SessionExpired { .. } => {}
+
                 BackendEvent::Connected {
                     account_id,
                     email,
