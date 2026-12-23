@@ -23,7 +23,6 @@ struct PendingAddAccount {
     id: String,
     source: AccountSource,
     token: Option<String>,
-    custom_label: Option<String>,
 }
 
 impl Drop for PendingAddAccount {
@@ -184,7 +183,6 @@ impl DesecApp {
             id: account_id.clone(),
             source: AccountSource::Login,
             token: None,
-            custom_label: None,
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -228,7 +226,7 @@ impl DesecApp {
         }
     }
 
-    fn start_add_account(&mut self, mut token_val: String, custom_label: Option<String>) {
+    fn start_add_account(&mut self, mut token_val: String) {
         if let Some(existing_id) = self.find_existing_account_for_token(&token_val) {
             token::scrub_secret(&mut token_val);
             self.accounts_modal = None;
@@ -245,7 +243,6 @@ impl DesecApp {
             id: account_id.clone(),
             source: AccountSource::Token,
             token: Some(token_val.clone()),
-            custom_label,
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -445,13 +442,6 @@ impl DesecApp {
             } else {
                 self.accounts_modal = Some(AccountsModal::new());
             }
-        }
-    }
-
-    fn rename_account(&mut self, account_id: &str, new_label: String) {
-        if let Some(acc) = self.account_mut(account_id) {
-            acc.label = new_label;
-            acc.custom_label = true;
         }
     }
 

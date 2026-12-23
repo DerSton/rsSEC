@@ -359,15 +359,9 @@ impl DesecApp {
             let pending_source = pending.source;
             let pending_token = pending.token.clone();
             let fallback_idx = self.accounts.len() + 1;
-            let (label, custom_label) = match pending.custom_label.clone() {
-                Some(custom) => (custom, true),
-                None => (
-                    email
-                        .clone()
-                        .unwrap_or_else(|| token::derive_fallback_label(&domains, fallback_idx)),
-                    false,
-                ),
-            };
+            let label = email
+                .clone()
+                .unwrap_or_else(|| token::derive_fallback_label(&domains, fallback_idx));
 
             let status_message = if domains.is_empty() {
                 "No domains in account".to_owned()
@@ -379,7 +373,6 @@ impl DesecApp {
                 pending_id.clone(),
                 label,
                 email,
-                custom_label,
                 pending_source,
                 pending_token,
                 status_message,
@@ -411,22 +404,20 @@ impl DesecApp {
             if email.is_some() && acc.email != email {
                 acc.email = email;
             }
-            if !acc.custom_label {
-                let summaries: Vec<DomainSummary> = acc
-                    .domains
-                    .values()
-                    .map(|d| DomainSummary {
-                        name: d.name.clone(),
-                        minimum_ttl: d.minimum_ttl,
-                    })
-                    .collect();
-                let detected = acc
-                    .email
-                    .clone()
-                    .unwrap_or_else(|| token::derive_fallback_label(&summaries, idx + 1));
-                if acc.label != detected {
-                    acc.label = detected;
-                }
+            let summaries: Vec<DomainSummary> = acc
+                .domains
+                .values()
+                .map(|d| DomainSummary {
+                    name: d.name.clone(),
+                    minimum_ttl: d.minimum_ttl,
+                })
+                .collect();
+            let detected = acc
+                .email
+                .clone()
+                .unwrap_or_else(|| token::derive_fallback_label(&summaries, idx + 1));
+            if acc.label != detected {
+                acc.label = detected;
             }
 
             if acc.domains.is_empty() {

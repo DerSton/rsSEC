@@ -53,11 +53,9 @@ pub struct AccountsModal {
     pub email_input: String,
     pub password_input: String,
     pub token_input: String,
-    pub label_input: String,
     pub totp: Option<TotpChallenge>,
     pub connecting: bool,
     pub error: Option<String>,
-    editing: Option<(String, String)>,
     request_initial_focus: bool,
 }
 
@@ -68,11 +66,9 @@ impl AccountsModal {
             email_input: String::new(),
             password_input: String::new(),
             token_input: String::new(),
-            label_input: String::new(),
             totp: None,
             connecting: false,
             error: None,
-            editing: None,
             request_initial_focus: true,
         }
     }
@@ -105,16 +101,9 @@ pub enum AccountsModalAction {
     CancelTotp {
         account_id: String,
     },
-    AddToken {
-        token: String,
-        custom_label: Option<String>,
-    },
+    AddToken(String),
     SwitchAccount(String),
     ReconnectAccount(String),
-    RenameAccount {
-        account_id: String,
-        new_label: String,
-    },
     RemoveAccount(String),
     Close,
 }
@@ -128,7 +117,7 @@ pub fn render_accounts_modal(
     let busy = modal.connecting || blocked;
     let can_close = !accounts.is_empty() && !busy && modal.totp.is_none();
 
-    if !busy && modal.editing.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if let Some(totp) = &modal.totp {
             return AccountsModalAction::CancelTotp {
                 account_id: totp.account_id.clone(),
@@ -286,19 +275,14 @@ fn render_auth_form(
                         .hint_text("API token")
                         .desired_width(f32::INFINITY),
                 );
-                let label_resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal.label_input)
-                        .hint_text("Label (optional)")
-                        .desired_width(f32::INFINITY),
-                );
 
                 if modal.request_initial_focus {
                     token_resp.request_focus();
                     modal.request_initial_focus = false;
                 }
 
-                let enter_pressed = (token_resp.lost_focus() || label_resp.lost_focus())
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter_pressed =
+                    token_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -314,15 +298,8 @@ fn render_auth_form(
                             .clicked()
                             || (enter_pressed && can_submit)
                         {
-                            let token = modal.token_input.trim().to_owned();
-                            let custom_label = {
-                                let trimmed = modal.label_input.trim();
-                                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                            };
-                            *action = AccountsModalAction::AddToken {
-                                token,
-                                custom_label,
-                            };
+                            *action =
+                                AccountsModalAction::AddToken(modal.token_input.trim().to_owned());
                         }
                     });
                 });
@@ -417,50 +394,12 @@ fn device_display_name(device: &TotpDevice) -> &str {
 
 fn render_account_row(
     ui: &mut egui::Ui,
-    modal: &mut AccountsModal,
+    modal: &AccountsModal,
     item: &AccountListItem,
     action: &mut AccountsModalAction,
 ) {
-    let is_editing = modal.editing.as_ref().is_some_and(|(id, _)| id == &item.id);
-
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-
-        if is_editing {
-            let mut commit = false;
-            let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-
-            ui.horizontal(|ui| {
-                if let Some((_, draft)) = &mut modal.editing {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(draft)
-                            .desired_width((ui.available_width() - 120.0).max(120.0)),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        commit = true;
-                    }
-                }
-                if ui.button("Save").clicked() {
-                    commit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-
-            if commit && let Some((id, draft)) = modal.editing.take() {
-                let trimmed = draft.trim().to_owned();
-                if !trimmed.is_empty() {
-                    *action = AccountsModalAction::RenameAccount {
-                        account_id: id,
-                        new_label: trimmed,
-                    };
-                }
-            } else if cancel {
-                modal.editing = None;
-            }
-            return;
-        }
 
         ui.horizontal(|ui| {
             let label_text = if item.active {
@@ -490,9 +429,6 @@ fn render_account_row(
                     };
                     if ui.button(remove_label).clicked() {
                         *action = AccountsModalAction::RemoveAccount(item.id.clone());
-                    }
-                    if ui.button("Rename").clicked() {
-                        modal.editing = Some((item.id.clone(), item.label.clone()));
                     }
                     if item.failed
                         && !item.source.is_login_session()

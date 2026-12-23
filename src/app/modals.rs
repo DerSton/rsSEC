@@ -65,23 +65,13 @@ impl DesecApp {
                     self.accounts_modal = Some(modal);
                     self.cancel_totp(account_id);
                 }
-                AccountsModalAction::AddToken {
-                    token,
-                    custom_label,
-                } => {
+                AccountsModalAction::AddToken(token) => {
                     self.accounts_modal = Some(modal);
-                    self.start_add_account(token, custom_label);
+                    self.start_add_account(token);
                 }
                 AccountsModalAction::SwitchAccount(id)
                 | AccountsModalAction::ReconnectAccount(id) => {
                     self.activate_account(&id);
-                }
-                AccountsModalAction::RenameAccount {
-                    account_id,
-                    new_label,
-                } => {
-                    self.accounts_modal = Some(modal);
-                    self.rename_account(&account_id, new_label);
                 }
                 AccountsModalAction::RemoveAccount(id) => {
                     self.accounts_modal = Some(modal);
