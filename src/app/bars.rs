@@ -66,10 +66,8 @@ impl DesecApp {
                                 }
                                 if pending > 0 {
                                     rich = rich.color(color_modified(ui));
-                                } else if acc.connection == ConnectionState::Failed {
+                                } else if acc.connection == ConnectionState::Expired {
                                     rich = rich.color(color_deleted(ui));
-                                } else if acc.connection == ConnectionState::Idle {
-                                    rich = rich.weak();
                                 }
 
                                 let resp = ui.selectable_label(is_active, rich);
@@ -77,11 +75,6 @@ impl DesecApp {
                                     switch_to = Some(acc.id.clone());
                                 }
                                 resp.on_hover_ui(|ui| {
-                                    if let Some(email) = &acc.email
-                                        && email != &acc.label
-                                    {
-                                        ui.label(email);
-                                    }
                                     ui.label(format!(
                                         "{} · {}",
                                         acc.source.label(),
@@ -328,8 +321,13 @@ impl DesecApp {
                     {
                         self.show_about_modal = true;
                     }
+                    let accounts_btn = if self.accounts.is_empty() {
+                        "Log in"
+                    } else {
+                        "Accounts"
+                    };
                     if ui
-                        .add_enabled(!modal_open, egui::Button::new("Accounts"))
+                        .add_enabled(!modal_open, egui::Button::new(accounts_btn))
                         .clicked()
                     {
                         self.accounts_modal = Some(AccountsModal::new());

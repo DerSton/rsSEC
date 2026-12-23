@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::model::{RrsetKey, ZoneRow};
 use crate::state::{AccountState, AccountViewMode, ConnectionState};
-use crate::token::{self, AccountSource, StoredAccount, StoredAccounts};
+use crate::token::{self, AccountSource};
 use crate::ui::accounts_modal::AccountsModal;
 use crate::ui::editor_modal::RecordEditorModal;
 use crate::ui::token_modals::{CreateTokenModal, CreatedTokenSecretModal};
@@ -21,15 +21,7 @@ use self::modals::ConfirmDiscard;
 
 struct PendingAddAccount {
     id: String,
-    token: String,
-    custom_label: Option<String>,
-    save_to_keyring: bool,
-}
-
-impl Drop for PendingAddAccount {
-    fn drop(&mut self) {
-        token::scrub_secret(&mut self.token);
-    }
+    source: AccountSource,
 }
 
 pub struct DesecApp {
@@ -37,7 +29,6 @@ pub struct DesecApp {
     accounts: Vec<AccountState>,
     active_account_id: Option<String>,
     pending_add: Option<PendingAddAccount>,
-    keyring_unloaded: bool,
 
     accounts_modal: Option<AccountsModal>,
     editor_modal: Option<RecordEditorModal>,
@@ -57,44 +48,13 @@ impl DesecApp {
         });
 
         let backend = BackendHandle::spawn(cc.egui_ctx.clone());
-        let (stored, keyring_err, keyring_unloaded) = match token::load_accounts() {
-            Ok(store) => (store, None, false),
-            Err(err) => (StoredAccounts::default(), Some(err), true),
-        };
-        let initial_active = stored.resolved_active_id().map(str::to_owned);
 
-        let mut accounts: Vec<AccountState> = stored
-            .accounts
-            .into_iter()
-            .map(AccountState::from_stored)
-            .collect();
-
-        if let Some(env_token) = token::load_env_token() {
-            let matches_active = initial_active.as_deref().is_some_and(|id| {
-                token::load_account_secret(id).ok().flatten().as_deref() == Some(env_token.as_str())
-            });
-            if !matches_active {
-                accounts.push(AccountState::from_env(env_token));
-            }
-        }
-
-        let active_account_id = initial_active.or_else(|| accounts.first().map(|a| a.id.clone()));
-        let mut accounts_modal = accounts.is_empty().then(AccountsModal::new);
-        if let Some(err) = keyring_err {
-            if let Some(modal) = &mut accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(first) = accounts.first_mut() {
-                first.error = Some(err);
-            }
-        }
-
-        let mut app = Self {
+        Self {
             backend,
-            accounts,
-            active_account_id: active_account_id.clone(),
+            accounts: Vec::new(),
+            active_account_id: None,
             pending_add: None,
-            keyring_unloaded,
-            accounts_modal,
+            accounts_modal: Some(AccountsModal::new()),
             editor_modal: None,
             create_token_modal: None,
             created_secret_modal: None,
@@ -102,13 +62,7 @@ impl DesecApp {
             show_about_modal: false,
             confirm_discard: None,
             allowed_to_close: false,
-        };
-
-        if let Some(id) = active_account_id {
-            app.connect_account(&id);
         }
-
-        app
     }
 
     fn has_open_modal(&self) -> bool {
@@ -156,144 +110,65 @@ impl DesecApp {
         (changes, domains)
     }
 
-    fn persist_keyring_index(&mut self) -> Result<(), String> {
-        if self.keyring_unloaded {
-            let existing = token::load_accounts()?;
-            for stored in existing.accounts {
-                if !self.accounts.iter().any(|a| a.id == stored.id) {
-                    self.accounts.push(AccountState::from_stored(stored));
-                }
-            }
-            self.keyring_unloaded = false;
-        }
-
-        let accounts: Vec<StoredAccount> = self
-            .accounts
-            .iter()
-            .filter(|a| a.source == AccountSource::Keyring)
-            .map(|a| StoredAccount {
-                id: a.id.clone(),
-                label: a.label.clone(),
-                email: a.email.clone(),
-                custom_label: a.custom_label,
-            })
-            .collect();
-
-        let active_id = self
-            .active_account_id
-            .as_ref()
-            .filter(|id| accounts.iter().any(|a| &a.id == *id))
-            .cloned();
-
-        token::save_accounts(&StoredAccounts {
-            active_id,
-            accounts,
-        })
-    }
-
     fn activate_account(&mut self, id: &str) {
-        if !self.accounts.iter().any(|a| a.id == id) {
-            return;
-        }
-        self.active_account_id = Some(id.to_owned());
-        let _ = self.persist_keyring_index();
-
-        let needs_connect = self.accounts.iter().any(|a| {
-            a.id == id
-                && matches!(
-                    a.connection,
-                    ConnectionState::Idle | ConnectionState::Failed
-                )
-        });
-        if needs_connect {
-            self.connect_account(id);
+        if self.accounts.iter().any(|a| a.id == id) {
+            self.active_account_id = Some(id.to_owned());
         }
     }
 
-    fn connect_account(&mut self, id: &str) {
-        let Some(acc) = self.account_mut(id) else {
-            return;
-        };
-
-        let secret = match acc.source {
-            AccountSource::Keyring => match token::load_account_secret(id) {
-                Ok(Some(secret)) => secret,
-                Ok(None) => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error =
-                        Some("Saved token missing from keyring. Re-add this account.".to_owned());
-                    acc.status_message = "Missing keyring token".to_owned();
-                    return;
-                }
-                Err(err) => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error = Some(err);
-                    acc.status_message = "Keyring error".to_owned();
-                    return;
-                }
-            },
-            AccountSource::Session | AccountSource::Env => match &acc.ephemeral_token {
-                Some(secret) => secret.clone(),
-                None => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error = Some("Session token unavailable.".to_owned());
-                    return;
-                }
-            },
-        };
-
-        acc.connection = ConnectionState::Connecting;
-        acc.busy_label = Some("Connecting...".to_owned());
-        acc.status_message = format!("Connecting ({})...", acc.source.label());
-        acc.error = None;
-
-        self.backend.send(BackendCommand::Connect {
-            account_id: id.to_owned(),
-            token: secret,
-        });
-    }
-
-    fn find_existing_account_for_token(&self, candidate: &str) -> Option<String> {
-        for acc in &self.accounts {
-            if acc.ephemeral_token.as_deref() == Some(candidate) {
-                return Some(acc.id.clone());
-            }
-            if acc.source == AccountSource::Keyring
-                && token::load_account_secret(&acc.id)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(candidate)
-            {
-                return Some(acc.id.clone());
-            }
-        }
-        None
-    }
-
-    fn start_add_account(
-        &mut self,
-        mut token_val: String,
-        custom_label: Option<String>,
-        save_to_keyring: bool,
-    ) {
-        if let Some(existing_id) = self.find_existing_account_for_token(&token_val) {
-            token::scrub_secret(&mut token_val);
-            self.accounts_modal = None;
-            self.activate_account(&existing_id);
-            if let Some(acc) = self.account_mut(&existing_id) {
-                acc.status_message = "Already added — switched to existing account".to_owned();
-            }
-            return;
-        }
-
-        let existing_ids: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
-        let account_id = token::generate_account_id(&existing_ids);
+    fn start_login(&mut self, email: String, password: String) {
+        let account_id = token::generate_account_id();
         self.pending_add = Some(PendingAddAccount {
             id: account_id.clone(),
-            token: token_val.clone(),
-            custom_label,
-            save_to_keyring,
+            source: AccountSource::Login,
+        });
+
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.connecting = true;
+            modal.error = None;
+        }
+
+        self.backend.send(BackendCommand::Login {
+            account_id,
+            email,
+            password,
+        });
+    }
+
+    fn submit_totp(&mut self, account_id: String, device_id: String, code: String) {
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.connecting = true;
+            modal.error = None;
+        }
+
+        self.backend.send(BackendCommand::VerifyTotp {
+            account_id,
+            device_id,
+            code,
+        });
+    }
+
+    fn cancel_totp(&mut self, account_id: String) {
+        self.backend.send(BackendCommand::CancelTotp { account_id });
+        if self
+            .pending_add
+            .as_ref()
+            .is_some_and(|p| p.source.is_login_session())
+        {
+            self.pending_add = None;
+        }
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.totp = None;
+            modal.connecting = false;
+            modal.error = None;
+        }
+    }
+
+    fn start_add_account(&mut self, token_val: String) {
+        let account_id = token::generate_account_id();
+        self.pending_add = Some(PendingAddAccount {
+            id: account_id.clone(),
+            source: AccountSource::Token,
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -477,16 +352,6 @@ impl DesecApp {
             account_id: removed.id.clone(),
         });
 
-        let mut keyring_err = None;
-        if removed.source == AccountSource::Keyring {
-            if let Err(err) = token::delete_account_secret(&removed.id) {
-                keyring_err = Some(err);
-            }
-            if let Err(err) = self.persist_keyring_index() {
-                keyring_err = keyring_err.or(Some(err));
-            }
-        }
-
         if self.active_account_id.as_deref() == Some(account_id) {
             let next_id = self
                 .accounts
@@ -504,61 +369,33 @@ impl DesecApp {
                 self.accounts_modal = Some(AccountsModal::new());
             }
         }
-
-        if let Some(err) = keyring_err {
-            if let Some(modal) = &mut self.accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(acc) = self.active_account_mut() {
-                acc.error = Some(err);
-            }
-        }
-    }
-
-    fn rename_account(&mut self, account_id: &str, new_label: String) {
-        let is_keyring = if let Some(acc) = self.account_mut(account_id) {
-            acc.label = new_label;
-            acc.custom_label = true;
-            acc.source == AccountSource::Keyring
-        } else {
-            return;
-        };
-
-        if is_keyring && let Err(err) = self.persist_keyring_index() {
-            if let Some(modal) = &mut self.accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(acc) = self.active_account_mut() {
-                acc.error = Some(err);
-            }
-        }
     }
 
     fn render_main_view(&mut self, ui: &mut egui::Ui) {
         let blocked = self.is_active_view_blocked();
         let mut open_editor: Option<RecordEditorModal> = None;
-        let mut retry_account_id: Option<String> = None;
+        let mut relogin_account: Option<(String, Option<String>)> = None;
         let mut retry_domain: Option<(String, String)> = None;
         let mut tokens_action: Option<(String, crate::ui::tokens_view::TokensViewAction)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(acc) = self.active_account_mut() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("No active account.");
+                    ui.label("No active session.");
                 });
                 return;
             };
 
             if !acc.is_connected() {
                 ui.centered_and_justified(|ui| {
-                    if acc.connection == ConnectionState::Failed {
+                    if acc.connection == ConnectionState::Expired {
                         ui.vertical_centered(|ui| {
-                            ui.label("Failed to connect this account.");
+                            ui.label("Session expired.");
                             ui.add_space(6.0);
-                            if ui.button("Retry").clicked() {
-                                retry_account_id = Some(acc.id.clone());
+                            if ui.button("Log in again").clicked() {
+                                relogin_account = Some((acc.id.clone(), acc.email.clone()));
                             }
                         });
-                    } else if acc.is_account_busy() {
-                        ui.label("Connecting...");
                     } else {
                         ui.label("No active session.");
                     }
@@ -656,8 +493,12 @@ impl DesecApp {
         if let Some(modal) = open_editor {
             self.editor_modal = Some(modal);
         }
-        if let Some(id) = retry_account_id {
-            self.connect_account(&id);
+        if let Some((id, email)) = relogin_account {
+            self.remove_account_now(&id);
+            self.accounts_modal = Some(match email {
+                Some(email) => AccountsModal::with_email(email),
+                None => AccountsModal::new(),
+            });
         }
         if let Some((acc_id, domain)) = retry_domain {
             self.request_fetch_zone(&acc_id, &domain);
@@ -691,5 +532,9 @@ impl eframe::App for DesecApp {
 
         let ctx = ui.ctx().clone();
         self.render_modals(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.backend.shutdown_blocking();
     }
 }

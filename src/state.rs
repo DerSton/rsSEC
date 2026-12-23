@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::model::{DomainSummary, RrsetData, RrsetKey, ZoneState};
-use crate::token::{AccountSource, StoredAccount, scrub_secret};
+use crate::token::AccountSource;
 use crate::token_model::{PolicyRule, TokenDraft, TokenInfo, TokenPolicyState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,19 +158,15 @@ impl TokenManagerState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
-    Idle,
-    Connecting,
     Connected,
-    Failed,
+    Expired,
 }
 
 impl ConnectionState {
     pub fn tag(self) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Connecting => "Connecting...",
             Self::Connected => "Connected",
-            Self::Failed => "Error",
+            Self::Expired => "Expired",
         }
     }
 }
@@ -267,10 +263,7 @@ pub struct AccountState {
     pub id: String,
     pub label: String,
     pub email: Option<String>,
-    pub custom_label: bool,
     pub source: AccountSource,
-    /// Kept in memory for `Session`/`Env` accounts; `Keyring` accounts load lazily from keyring.
-    pub ephemeral_token: Option<String>,
 
     pub connection: ConnectionState,
     pub busy_label: Option<String>,
@@ -284,45 +277,22 @@ pub struct AccountState {
     pub token_manager: TokenManagerState,
 }
 
-impl Drop for AccountState {
-    fn drop(&mut self) {
-        if let Some(token) = &mut self.ephemeral_token {
-            scrub_secret(token);
-        }
-    }
-}
-
 impl AccountState {
-    pub fn from_stored(stored: StoredAccount) -> Self {
+    pub fn new_session(
+        id: String,
+        label: String,
+        email: Option<String>,
+        source: AccountSource,
+        status_message: String,
+    ) -> Self {
         Self {
-            id: stored.id,
-            label: stored.label,
-            email: stored.email,
-            custom_label: stored.custom_label,
-            source: AccountSource::Keyring,
-            ephemeral_token: None,
-            connection: ConnectionState::Idle,
+            id,
+            label,
+            email,
+            source,
+            connection: ConnectionState::Connected,
             busy_label: None,
-            status_message: "Click to connect".to_owned(),
-            error: None,
-            domains: BTreeMap::new(),
-            active_domain: None,
-            view_mode: AccountViewMode::Zones,
-            token_manager: TokenManagerState::new(),
-        }
-    }
-
-    pub fn from_env(token: String) -> Self {
-        Self {
-            id: "env".to_owned(),
-            label: "DESEC_TOKEN".to_owned(),
-            email: None,
-            custom_label: false,
-            source: AccountSource::Env,
-            ephemeral_token: Some(token),
-            connection: ConnectionState::Idle,
-            busy_label: None,
-            status_message: "Click to connect".to_owned(),
+            status_message,
             error: None,
             domains: BTreeMap::new(),
             active_domain: None,
@@ -409,12 +379,13 @@ mod tests {
     use super::*;
 
     fn sample_account() -> AccountState {
-        AccountState::from_stored(StoredAccount {
-            id: "acc-1".to_owned(),
-            label: "alice@example.com".to_owned(),
-            email: Some("alice@example.com".to_owned()),
-            custom_label: false,
-        })
+        AccountState::new_session(
+            "acc-1".to_owned(),
+            "alice@example.com".to_owned(),
+            Some("alice@example.com".to_owned()),
+            AccountSource::Token,
+            "Connected".to_owned(),
+        )
     }
 
     #[test]
