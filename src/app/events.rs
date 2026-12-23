@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
-
 use crate::backend::BackendEvent;
 use crate::model::DomainSummary;
-use crate::state::{AccountState, AccountViewMode, ConnectionState, TokenEntry, TokenManagerState};
+use crate::state::{AccountState, ConnectionState, TokenEntry};
 use crate::token::{self, AccountSource};
 use crate::token_model::TokenPolicyState;
 use crate::ui::token_modals::CreatedTokenSecretModal;
@@ -315,61 +313,27 @@ impl DesecApp {
                 ),
             };
 
-            let mut keyring_warning = None;
-            let (source, ephemeral_token) = if pending.save_to_keyring {
-                match token::save_account_secret(&pending_id, &pending_token) {
-                    Ok(()) => (AccountSource::Keyring, None),
-                    Err(err) => {
-                        keyring_warning = Some(err);
-                        (AccountSource::Session, Some(pending_token.clone()))
-                    }
-                }
-            } else {
-                (AccountSource::Session, Some(pending_token.clone()))
-            };
-
             let status_message = if domains.is_empty() {
                 "No domains in account".to_owned()
             } else {
                 format!("Connected ({} domains)", domains.len())
             };
 
-            let mut acc = AccountState {
-                id: pending_id.clone(),
+            let mut acc = AccountState::new_session(
+                pending_id.clone(),
                 label,
                 email,
                 custom_label,
-                source,
-                ephemeral_token,
-                connection: ConnectionState::Connected,
-                busy_label: None,
+                AccountSource::Token,
+                Some(pending_token),
                 status_message,
-                error: keyring_warning,
-                domains: BTreeMap::new(),
-                active_domain: None,
-                view_mode: AccountViewMode::Zones,
-                token_manager: TokenManagerState::new(),
-            };
+            );
             acc.sync_domains(domains);
             let first_domain = acc.active_domain.clone();
 
             self.accounts.push(acc);
             self.active_account_id = Some(pending_id.clone());
             self.accounts_modal = None;
-
-            if source == AccountSource::Keyring
-                && let Err(err) = self.persist_keyring_index()
-            {
-                let _ = token::delete_account_secret(&pending_id);
-                if let Some(acc) = self.account_mut(&pending_id) {
-                    acc.source = AccountSource::Session;
-                    acc.ephemeral_token = Some(pending_token);
-                    acc.error = Some(err);
-                }
-            } else {
-                let mut scrubbed = pending_token;
-                token::scrub_secret(&mut scrubbed);
-            }
 
             if let Some(domain) = first_domain {
                 self.request_fetch_zone(&pending_id, &domain);
@@ -381,7 +345,6 @@ impl DesecApp {
             return;
         };
 
-        let mut persist_needed = false;
         let fetch_domain = {
             let acc = &mut self.accounts[idx];
             acc.connection = ConnectionState::Connected;
@@ -391,7 +354,6 @@ impl DesecApp {
 
             if email.is_some() && acc.email != email {
                 acc.email = email;
-                persist_needed = acc.source == AccountSource::Keyring;
             }
             if !acc.custom_label {
                 let summaries: Vec<DomainSummary> = acc
@@ -408,7 +370,6 @@ impl DesecApp {
                     .unwrap_or_else(|| token::derive_fallback_label(&summaries, idx + 1));
                 if acc.label != detected {
                     acc.label = detected;
-                    persist_needed = acc.source == AccountSource::Keyring;
                 }
             }
 
@@ -423,9 +384,6 @@ impl DesecApp {
             }
         };
 
-        if persist_needed {
-            let _ = self.persist_keyring_index();
-        }
         if let Some(domain) = fetch_domain {
             self.request_fetch_zone(&account_id, &domain);
         }

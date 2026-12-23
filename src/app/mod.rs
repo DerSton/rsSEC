@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::model::{RrsetKey, ZoneRow};
 use crate::state::{AccountState, AccountViewMode, ConnectionState};
-use crate::token::{self, AccountSource, StoredAccount, StoredAccounts};
+use crate::token::{self, AccountSource};
 use crate::ui::accounts_modal::AccountsModal;
 use crate::ui::editor_modal::RecordEditorModal;
 use crate::ui::token_modals::{CreateTokenModal, CreatedTokenSecretModal};
@@ -23,7 +23,6 @@ struct PendingAddAccount {
     id: String,
     token: String,
     custom_label: Option<String>,
-    save_to_keyring: bool,
 }
 
 impl Drop for PendingAddAccount {
@@ -37,7 +36,6 @@ pub struct DesecApp {
     accounts: Vec<AccountState>,
     active_account_id: Option<String>,
     pending_add: Option<PendingAddAccount>,
-    keyring_unloaded: bool,
 
     accounts_modal: Option<AccountsModal>,
     editor_modal: Option<RecordEditorModal>,
@@ -57,44 +55,13 @@ impl DesecApp {
         });
 
         let backend = BackendHandle::spawn(cc.egui_ctx.clone());
-        let (stored, keyring_err, keyring_unloaded) = match token::load_accounts() {
-            Ok(store) => (store, None, false),
-            Err(err) => (StoredAccounts::default(), Some(err), true),
-        };
-        let initial_active = stored.resolved_active_id().map(str::to_owned);
 
-        let mut accounts: Vec<AccountState> = stored
-            .accounts
-            .into_iter()
-            .map(AccountState::from_stored)
-            .collect();
-
-        if let Some(env_token) = token::load_env_token() {
-            let matches_active = initial_active.as_deref().is_some_and(|id| {
-                token::load_account_secret(id).ok().flatten().as_deref() == Some(env_token.as_str())
-            });
-            if !matches_active {
-                accounts.push(AccountState::from_env(env_token));
-            }
-        }
-
-        let active_account_id = initial_active.or_else(|| accounts.first().map(|a| a.id.clone()));
-        let mut accounts_modal = accounts.is_empty().then(AccountsModal::new);
-        if let Some(err) = keyring_err {
-            if let Some(modal) = &mut accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(first) = accounts.first_mut() {
-                first.error = Some(err);
-            }
-        }
-
-        let mut app = Self {
+        Self {
             backend,
-            accounts,
-            active_account_id: active_account_id.clone(),
+            accounts: Vec::new(),
+            active_account_id: None,
             pending_add: None,
-            keyring_unloaded,
-            accounts_modal,
+            accounts_modal: Some(AccountsModal::new()),
             editor_modal: None,
             create_token_modal: None,
             created_secret_modal: None,
@@ -102,13 +69,7 @@ impl DesecApp {
             show_about_modal: false,
             confirm_discard: None,
             allowed_to_close: false,
-        };
-
-        if let Some(id) = active_account_id {
-            app.connect_account(&id);
         }
-
-        app
     }
 
     fn has_open_modal(&self) -> bool {
@@ -156,47 +117,11 @@ impl DesecApp {
         (changes, domains)
     }
 
-    fn persist_keyring_index(&mut self) -> Result<(), String> {
-        if self.keyring_unloaded {
-            let existing = token::load_accounts()?;
-            for stored in existing.accounts {
-                if !self.accounts.iter().any(|a| a.id == stored.id) {
-                    self.accounts.push(AccountState::from_stored(stored));
-                }
-            }
-            self.keyring_unloaded = false;
-        }
-
-        let accounts: Vec<StoredAccount> = self
-            .accounts
-            .iter()
-            .filter(|a| a.source == AccountSource::Keyring)
-            .map(|a| StoredAccount {
-                id: a.id.clone(),
-                label: a.label.clone(),
-                email: a.email.clone(),
-                custom_label: a.custom_label,
-            })
-            .collect();
-
-        let active_id = self
-            .active_account_id
-            .as_ref()
-            .filter(|id| accounts.iter().any(|a| &a.id == *id))
-            .cloned();
-
-        token::save_accounts(&StoredAccounts {
-            active_id,
-            accounts,
-        })
-    }
-
     fn activate_account(&mut self, id: &str) {
         if !self.accounts.iter().any(|a| a.id == id) {
             return;
         }
         self.active_account_id = Some(id.to_owned());
-        let _ = self.persist_keyring_index();
 
         let needs_connect = self.accounts.iter().any(|a| {
             a.id == id
@@ -216,23 +141,7 @@ impl DesecApp {
         };
 
         let secret = match acc.source {
-            AccountSource::Keyring => match token::load_account_secret(id) {
-                Ok(Some(secret)) => secret,
-                Ok(None) => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error =
-                        Some("Saved token missing from keyring. Re-add this account.".to_owned());
-                    acc.status_message = "Missing keyring token".to_owned();
-                    return;
-                }
-                Err(err) => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error = Some(err);
-                    acc.status_message = "Keyring error".to_owned();
-                    return;
-                }
-            },
-            AccountSource::Session | AccountSource::Env => match &acc.ephemeral_token {
+            AccountSource::Token => match &acc.ephemeral_token {
                 Some(secret) => secret.clone(),
                 None => {
                     acc.connection = ConnectionState::Failed;
@@ -240,6 +149,11 @@ impl DesecApp {
                     return;
                 }
             },
+            AccountSource::Login => {
+                acc.connection = ConnectionState::Failed;
+                acc.error = Some("Session expired. Please log in again.".to_owned());
+                return;
+            }
         };
 
         acc.connection = ConnectionState::Connecting;
@@ -254,29 +168,13 @@ impl DesecApp {
     }
 
     fn find_existing_account_for_token(&self, candidate: &str) -> Option<String> {
-        for acc in &self.accounts {
-            if acc.ephemeral_token.as_deref() == Some(candidate) {
-                return Some(acc.id.clone());
-            }
-            if acc.source == AccountSource::Keyring
-                && token::load_account_secret(&acc.id)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(candidate)
-            {
-                return Some(acc.id.clone());
-            }
-        }
-        None
+        self.accounts
+            .iter()
+            .find(|acc| acc.ephemeral_token.as_deref() == Some(candidate))
+            .map(|acc| acc.id.clone())
     }
 
-    fn start_add_account(
-        &mut self,
-        mut token_val: String,
-        custom_label: Option<String>,
-        save_to_keyring: bool,
-    ) {
+    fn start_add_account(&mut self, mut token_val: String, custom_label: Option<String>) {
         if let Some(existing_id) = self.find_existing_account_for_token(&token_val) {
             token::scrub_secret(&mut token_val);
             self.accounts_modal = None;
@@ -293,7 +191,6 @@ impl DesecApp {
             id: account_id.clone(),
             token: token_val.clone(),
             custom_label,
-            save_to_keyring,
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -477,16 +374,6 @@ impl DesecApp {
             account_id: removed.id.clone(),
         });
 
-        let mut keyring_err = None;
-        if removed.source == AccountSource::Keyring {
-            if let Err(err) = token::delete_account_secret(&removed.id) {
-                keyring_err = Some(err);
-            }
-            if let Err(err) = self.persist_keyring_index() {
-                keyring_err = keyring_err.or(Some(err));
-            }
-        }
-
         if self.active_account_id.as_deref() == Some(account_id) {
             let next_id = self
                 .accounts
@@ -504,31 +391,12 @@ impl DesecApp {
                 self.accounts_modal = Some(AccountsModal::new());
             }
         }
-
-        if let Some(err) = keyring_err {
-            if let Some(modal) = &mut self.accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(acc) = self.active_account_mut() {
-                acc.error = Some(err);
-            }
-        }
     }
 
     fn rename_account(&mut self, account_id: &str, new_label: String) {
-        let is_keyring = if let Some(acc) = self.account_mut(account_id) {
+        if let Some(acc) = self.account_mut(account_id) {
             acc.label = new_label;
             acc.custom_label = true;
-            acc.source == AccountSource::Keyring
-        } else {
-            return;
-        };
-
-        if is_keyring && let Err(err) = self.persist_keyring_index() {
-            if let Some(modal) = &mut self.accounts_modal {
-                modal.error = Some(err);
-            } else if let Some(acc) = self.active_account_mut() {
-                acc.error = Some(err);
-            }
         }
     }
 

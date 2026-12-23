@@ -19,7 +19,6 @@ pub struct AccountListItem {
 pub struct AccountsModal {
     pub token_input: String,
     pub label_input: String,
-    pub save_to_keyring: bool,
     pub connecting: bool,
     pub error: Option<String>,
     editing: Option<(String, String)>,
@@ -30,7 +29,6 @@ impl AccountsModal {
         Self {
             token_input: String::new(),
             label_input: String::new(),
-            save_to_keyring: true,
             connecting: false,
             error: None,
             editing: None,
@@ -49,7 +47,6 @@ pub enum AccountsModalAction {
     AddAccount {
         token: String,
         custom_label: Option<String>,
-        save_to_keyring: bool,
     },
     SwitchAccount(String),
     ReconnectAccount(String),
@@ -106,8 +103,6 @@ pub fn render_accounts_modal(
 
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut modal.save_to_keyring, "Save to keyring");
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if can_close && ui.button("Close").clicked() {
                             action = AccountsModalAction::Close;
@@ -132,7 +127,6 @@ pub fn render_accounts_modal(
                             action = AccountsModalAction::AddAccount {
                                 token,
                                 custom_label,
-                                save_to_keyring: modal.save_to_keyring,
                             };
                         }
                     });

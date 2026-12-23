@@ -52,10 +52,9 @@ impl DesecApp {
                 AccountsModalAction::AddAccount {
                     token,
                     custom_label,
-                    save_to_keyring,
                 } => {
                     self.accounts_modal = Some(modal);
-                    self.start_add_account(token, custom_label, save_to_keyring);
+                    self.start_add_account(token, custom_label);
                 }
                 AccountsModalAction::SwitchAccount(id)
                 | AccountsModalAction::ReconnectAccount(id) => {
