@@ -50,7 +50,7 @@ impl DesecApp {
                 BackendEvent::SessionExpired { account_id } => {
                     let is_active = self.active_account_id.as_deref() == Some(account_id.as_str());
                     if let Some(acc) = self.account_mut(&account_id) {
-                        acc.connection = ConnectionState::Failed;
+                        acc.connection = ConnectionState::Expired;
                         acc.busy_label = None;
                         acc.status_message = "Session expired".to_owned();
                         acc.error = Some("Session expired. Please log in again.".to_owned());
@@ -319,9 +319,6 @@ impl DesecApp {
                             dom.status_message = format!("{context} failed");
                         } else {
                             acc.busy_label = None;
-                            if acc.connection == ConnectionState::Connecting {
-                                acc.connection = ConnectionState::Failed;
-                            }
                             acc.error = Some(format!("{context}: {message}"));
                             acc.status_message = format!("{context} failed");
                         }
@@ -349,90 +346,43 @@ impl DesecApp {
         email: Option<String>,
         domains: Vec<DomainSummary>,
     ) {
-        if self
+        if !self
             .pending_add
             .as_ref()
             .is_some_and(|p| p.id == account_id)
         {
-            let pending = self.pending_add.take().expect("checked above");
-            let pending_id = pending.id.clone();
-            let pending_source = pending.source;
-            let pending_token = pending.token.clone();
-            let fallback_idx = self.accounts.len() + 1;
-            let label = email
-                .clone()
-                .unwrap_or_else(|| token::derive_fallback_label(&domains, fallback_idx));
-
-            let status_message = if domains.is_empty() {
-                "No domains in account".to_owned()
-            } else {
-                format!("Connected ({} domains)", domains.len())
-            };
-
-            let mut acc = AccountState::new_session(
-                pending_id.clone(),
-                label,
-                email,
-                pending_source,
-                pending_token,
-                status_message,
-            );
-            acc.sync_domains(domains);
-            let first_domain = acc.active_domain.clone();
-
-            self.accounts.push(acc);
-            self.active_account_id = Some(pending_id.clone());
-            self.accounts_modal = None;
-
-            if let Some(domain) = first_domain {
-                self.request_fetch_zone(&pending_id, &domain);
-            }
             return;
         }
 
-        let Some(idx) = self.accounts.iter().position(|a| a.id == account_id) else {
-            return;
+        let pending = self.pending_add.take().expect("checked above");
+        let pending_id = pending.id.clone();
+        let fallback_idx = self.accounts.len() + 1;
+        let label = email
+            .clone()
+            .unwrap_or_else(|| token::derive_fallback_label(&domains, fallback_idx));
+
+        let status_message = if domains.is_empty() {
+            "No domains in account".to_owned()
+        } else {
+            format!("Connected ({} domains)", domains.len())
         };
 
-        let fetch_domain = {
-            let acc = &mut self.accounts[idx];
-            acc.connection = ConnectionState::Connected;
-            acc.busy_label = None;
-            acc.error = None;
-            acc.sync_domains(domains);
+        let mut acc = AccountState::new_session(
+            pending_id.clone(),
+            label,
+            email,
+            pending.source,
+            status_message,
+        );
+        acc.sync_domains(domains);
+        let first_domain = acc.active_domain.clone();
 
-            if email.is_some() && acc.email != email {
-                acc.email = email;
-            }
-            let summaries: Vec<DomainSummary> = acc
-                .domains
-                .values()
-                .map(|d| DomainSummary {
-                    name: d.name.clone(),
-                    minimum_ttl: d.minimum_ttl,
-                })
-                .collect();
-            let detected = acc
-                .email
-                .clone()
-                .unwrap_or_else(|| token::derive_fallback_label(&summaries, idx + 1));
-            if acc.label != detected {
-                acc.label = detected;
-            }
+        self.accounts.push(acc);
+        self.active_account_id = Some(pending_id.clone());
+        self.accounts_modal = None;
 
-            if acc.domains.is_empty() {
-                acc.status_message = "No domains in account".to_owned();
-                None
-            } else {
-                acc.status_message = format!("Connected ({} domains)", acc.domains.len());
-                acc.active_domain()
-                    .filter(|d| d.zone.is_none() && !d.loading)
-                    .map(|d| d.name.clone())
-            }
-        };
-
-        if let Some(domain) = fetch_domain {
-            self.request_fetch_zone(&account_id, &domain);
+        if let Some(domain) = first_domain {
+            self.request_fetch_zone(&pending_id, &domain);
         }
     }
 }

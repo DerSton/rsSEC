@@ -2,7 +2,6 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::backend::BackendCommand;
-use crate::state::ConnectionState;
 use crate::ui::accounts_modal::{AccountListItem, AccountsModalAction, render_accounts_modal};
 use crate::ui::editor_modal::{EditorOutcome, render_editor_modal};
 use crate::ui::modals::{ReviewModalAction, render_about_modal, render_review_modal};
@@ -36,11 +35,9 @@ impl DesecApp {
                 .map(|acc| AccountListItem {
                     id: acc.id.clone(),
                     label: acc.label.clone(),
-                    email: acc.email.clone(),
                     source: acc.source,
                     active: self.active_account_id.as_deref() == Some(acc.id.as_str()),
                     status_tag: acc.connection.tag(),
-                    failed: acc.connection == ConnectionState::Failed,
                     pending_changes: acc.pending_changes(),
                 })
                 .collect();
@@ -69,8 +66,7 @@ impl DesecApp {
                     self.accounts_modal = Some(modal);
                     self.start_add_account(token);
                 }
-                AccountsModalAction::SwitchAccount(id)
-                | AccountsModalAction::ReconnectAccount(id) => {
+                AccountsModalAction::SwitchAccount(id) => {
                     self.activate_account(&id);
                 }
                 AccountsModalAction::RemoveAccount(id) => {

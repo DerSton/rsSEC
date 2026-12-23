@@ -22,15 +22,6 @@ use self::modals::ConfirmDiscard;
 struct PendingAddAccount {
     id: String,
     source: AccountSource,
-    token: Option<String>,
-}
-
-impl Drop for PendingAddAccount {
-    fn drop(&mut self) {
-        if let Some(token) = &mut self.token {
-            token::scrub_secret(token);
-        }
-    }
 }
 
 pub struct DesecApp {
@@ -120,69 +111,16 @@ impl DesecApp {
     }
 
     fn activate_account(&mut self, id: &str) {
-        if !self.accounts.iter().any(|a| a.id == id) {
-            return;
+        if self.accounts.iter().any(|a| a.id == id) {
+            self.active_account_id = Some(id.to_owned());
         }
-        self.active_account_id = Some(id.to_owned());
-
-        let needs_connect = self.accounts.iter().any(|a| {
-            a.id == id
-                && matches!(
-                    a.connection,
-                    ConnectionState::Idle | ConnectionState::Failed
-                )
-        });
-        if needs_connect {
-            self.connect_account(id);
-        }
-    }
-
-    fn connect_account(&mut self, id: &str) {
-        let Some(acc) = self.account_mut(id) else {
-            return;
-        };
-
-        let secret = match acc.source {
-            AccountSource::Token => match &acc.ephemeral_token {
-                Some(secret) => secret.clone(),
-                None => {
-                    acc.connection = ConnectionState::Failed;
-                    acc.error = Some("Session token unavailable.".to_owned());
-                    return;
-                }
-            },
-            AccountSource::Login => {
-                acc.connection = ConnectionState::Failed;
-                acc.error = Some("Session expired. Please log in again.".to_owned());
-                return;
-            }
-        };
-
-        acc.connection = ConnectionState::Connecting;
-        acc.busy_label = Some("Connecting...".to_owned());
-        acc.status_message = format!("Connecting ({})...", acc.source.label());
-        acc.error = None;
-
-        self.backend.send(BackendCommand::Connect {
-            account_id: id.to_owned(),
-            token: secret,
-        });
-    }
-
-    fn find_existing_account_for_token(&self, candidate: &str) -> Option<String> {
-        self.accounts
-            .iter()
-            .find(|acc| acc.ephemeral_token.as_deref() == Some(candidate))
-            .map(|acc| acc.id.clone())
     }
 
     fn start_login(&mut self, email: String, password: String) {
-        let existing_ids: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
-        let account_id = token::generate_account_id(&existing_ids);
+        let account_id = token::generate_account_id();
         self.pending_add = Some(PendingAddAccount {
             id: account_id.clone(),
             source: AccountSource::Login,
-            token: None,
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -226,23 +164,11 @@ impl DesecApp {
         }
     }
 
-    fn start_add_account(&mut self, mut token_val: String) {
-        if let Some(existing_id) = self.find_existing_account_for_token(&token_val) {
-            token::scrub_secret(&mut token_val);
-            self.accounts_modal = None;
-            self.activate_account(&existing_id);
-            if let Some(acc) = self.account_mut(&existing_id) {
-                acc.status_message = "Already added — switched to existing account".to_owned();
-            }
-            return;
-        }
-
-        let existing_ids: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
-        let account_id = token::generate_account_id(&existing_ids);
+    fn start_add_account(&mut self, token_val: String) {
+        let account_id = token::generate_account_id();
         self.pending_add = Some(PendingAddAccount {
             id: account_id.clone(),
             source: AccountSource::Token,
-            token: Some(token_val.clone()),
         });
 
         if let Some(modal) = &mut self.accounts_modal {
@@ -448,7 +374,6 @@ impl DesecApp {
     fn render_main_view(&mut self, ui: &mut egui::Ui) {
         let blocked = self.is_active_view_blocked();
         let mut open_editor: Option<RecordEditorModal> = None;
-        let mut retry_account_id: Option<String> = None;
         let mut relogin_account: Option<(String, Option<String>)> = None;
         let mut retry_domain: Option<(String, String)> = None;
         let mut tokens_action: Option<(String, crate::ui::tokens_view::TokensViewAction)> = None;
@@ -463,24 +388,14 @@ impl DesecApp {
 
             if !acc.is_connected() {
                 ui.centered_and_justified(|ui| {
-                    if acc.connection == ConnectionState::Failed {
+                    if acc.connection == ConnectionState::Expired {
                         ui.vertical_centered(|ui| {
-                            if acc.source.is_login_session() {
-                                ui.label("Session expired.");
-                                ui.add_space(6.0);
-                                if ui.button("Log in again").clicked() {
-                                    relogin_account = Some((acc.id.clone(), acc.email.clone()));
-                                }
-                            } else {
-                                ui.label("Failed to connect this account.");
-                                ui.add_space(6.0);
-                                if ui.button("Retry").clicked() {
-                                    retry_account_id = Some(acc.id.clone());
-                                }
+                            ui.label("Session expired.");
+                            ui.add_space(6.0);
+                            if ui.button("Log in again").clicked() {
+                                relogin_account = Some((acc.id.clone(), acc.email.clone()));
                             }
                         });
-                    } else if acc.is_account_busy() {
-                        ui.label("Connecting...");
                     } else {
                         ui.label("No active session.");
                     }
@@ -577,9 +492,6 @@ impl DesecApp {
 
         if let Some(modal) = open_editor {
             self.editor_modal = Some(modal);
-        }
-        if let Some(id) = retry_account_id {
-            self.connect_account(&id);
         }
         if let Some((id, email)) = relogin_account {
             self.remove_account_now(&id);

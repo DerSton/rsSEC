@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::model::{DomainSummary, RrsetData, RrsetKey, ZoneState};
-use crate::token::{AccountSource, scrub_secret};
+use crate::token::AccountSource;
 use crate::token_model::{PolicyRule, TokenDraft, TokenInfo, TokenPolicyState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -158,19 +158,15 @@ impl TokenManagerState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
-    Idle,
-    Connecting,
     Connected,
-    Failed,
+    Expired,
 }
 
 impl ConnectionState {
     pub fn tag(self) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Connecting => "Connecting...",
             Self::Connected => "Connected",
-            Self::Failed => "Error",
+            Self::Expired => "Expired",
         }
     }
 }
@@ -268,8 +264,6 @@ pub struct AccountState {
     pub label: String,
     pub email: Option<String>,
     pub source: AccountSource,
-    /// Kept in memory for `Token` accounts so retry works without persistence.
-    pub ephemeral_token: Option<String>,
 
     pub connection: ConnectionState,
     pub busy_label: Option<String>,
@@ -283,21 +277,12 @@ pub struct AccountState {
     pub token_manager: TokenManagerState,
 }
 
-impl Drop for AccountState {
-    fn drop(&mut self) {
-        if let Some(token) = &mut self.ephemeral_token {
-            scrub_secret(token);
-        }
-    }
-}
-
 impl AccountState {
     pub fn new_session(
         id: String,
         label: String,
         email: Option<String>,
         source: AccountSource,
-        ephemeral_token: Option<String>,
         status_message: String,
     ) -> Self {
         Self {
@@ -305,7 +290,6 @@ impl AccountState {
             label,
             email,
             source,
-            ephemeral_token,
             connection: ConnectionState::Connected,
             busy_label: None,
             status_message,
@@ -400,7 +384,6 @@ mod tests {
             "alice@example.com".to_owned(),
             Some("alice@example.com".to_owned()),
             AccountSource::Token,
-            None,
             "Connected".to_owned(),
         )
     }

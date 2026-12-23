@@ -8,11 +8,9 @@ use crate::ui::theme::{color_deleted, color_modified};
 pub struct AccountListItem {
     pub id: String,
     pub label: String,
-    pub email: Option<String>,
     pub source: AccountSource,
     pub active: bool,
     pub status_tag: &'static str,
-    pub failed: bool,
     pub pending_changes: usize,
 }
 
@@ -103,7 +101,6 @@ pub enum AccountsModalAction {
     },
     AddToken(String),
     SwitchAccount(String),
-    ReconnectAccount(String),
     RemoveAccount(String),
     Close,
 }
@@ -430,27 +427,14 @@ fn render_account_row(
                     if ui.button(remove_label).clicked() {
                         *action = AccountsModalAction::RemoveAccount(item.id.clone());
                     }
-                    if item.failed
-                        && !item.source.is_login_session()
-                        && ui.button("Retry").clicked()
-                    {
-                        *action = AccountsModalAction::ReconnectAccount(item.id.clone());
-                    }
                 });
             });
         });
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{} · {}", item.source.label(), item.status_tag))
-                    .small()
-                    .weak(),
-            );
-            if let Some(email) = &item.email
-                && email != &item.label
-            {
-                ui.label(RichText::new(format!("· {email}")).small().weak());
-            }
-        });
+        ui.label(
+            RichText::new(format!("{} · {}", item.source.label(), item.status_tag))
+                .small()
+                .weak(),
+        );
     });
 }

@@ -1,5 +1,4 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::model::DomainSummary;
 
@@ -34,18 +33,8 @@ pub fn scrub_secret(secret: &mut String) {
 }
 
 /// Generates a unique local account identifier for an in-memory session.
-pub fn generate_account_id(existing_ids: &[&str]) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    loop {
-        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = format!("acc-{millis:x}-{seq}");
-        if !existing_ids.contains(&candidate.as_str()) {
-            return candidate;
-        }
-    }
+pub fn generate_account_id() -> String {
+    format!("acc-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Builds a readable fallback label when `GET /auth/account/` is unavailable (e.g. scoped tokens).
