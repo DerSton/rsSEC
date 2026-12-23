@@ -49,7 +49,23 @@ impl DesecApp {
                 AccountsModalAction::None => {
                     self.accounts_modal = Some(modal);
                 }
-                AccountsModalAction::AddAccount {
+                AccountsModalAction::Login { email, password } => {
+                    self.accounts_modal = Some(modal);
+                    self.start_login(email, password);
+                }
+                AccountsModalAction::VerifyTotp {
+                    account_id,
+                    device_id,
+                    code,
+                } => {
+                    self.accounts_modal = Some(modal);
+                    self.submit_totp(account_id, device_id, code);
+                }
+                AccountsModalAction::CancelTotp { account_id } => {
+                    self.accounts_modal = Some(modal);
+                    self.cancel_totp(account_id);
+                }
+                AccountsModalAction::AddToken {
                     token,
                     custom_label,
                 } => {

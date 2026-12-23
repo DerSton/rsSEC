@@ -1,8 +1,9 @@
 use crate::backend::BackendEvent;
 use crate::model::DomainSummary;
 use crate::state::{AccountState, ConnectionState, TokenEntry};
-use crate::token::{self, AccountSource};
+use crate::token;
 use crate::token_model::TokenPolicyState;
+use crate::ui::accounts_modal::TotpChallenge;
 use crate::ui::token_modals::CreatedTokenSecretModal;
 
 use super::DesecApp;
@@ -11,9 +12,59 @@ impl DesecApp {
     pub(super) fn handle_backend_events(&mut self) {
         while let Some(event) = self.backend.try_recv() {
             match event {
-                BackendEvent::TotpRequired { .. }
-                | BackendEvent::TotpError { .. }
-                | BackendEvent::SessionExpired { .. } => {}
+                BackendEvent::TotpRequired {
+                    account_id,
+                    email,
+                    devices,
+                } => {
+                    if let Some(modal) = &mut self.accounts_modal {
+                        modal.connecting = false;
+                        modal.error = None;
+                        modal.totp = Some(TotpChallenge {
+                            account_id,
+                            email,
+                            devices,
+                            selected_idx: 0,
+                            code_input: String::new(),
+                            request_focus: true,
+                        });
+                    }
+                }
+
+                BackendEvent::TotpError {
+                    account_id,
+                    message,
+                } => {
+                    if let Some(modal) = &mut self.accounts_modal
+                        && modal.totp.as_ref().is_some_and(|t| t.account_id == account_id)
+                    {
+                        modal.connecting = false;
+                        modal.error = Some(message);
+                        if let Some(totp) = &mut modal.totp {
+                            token::scrub_secret(&mut totp.code_input);
+                            totp.request_focus = true;
+                        }
+                    }
+                }
+
+                BackendEvent::SessionExpired { account_id } => {
+                    let is_active = self.active_account_id.as_deref() == Some(account_id.as_str());
+                    if let Some(acc) = self.account_mut(&account_id) {
+                        acc.connection = ConnectionState::Failed;
+                        acc.busy_label = None;
+                        acc.status_message = "Session expired".to_owned();
+                        acc.error = Some("Session expired. Please log in again.".to_owned());
+                        for dom in acc.domains.values_mut() {
+                            dom.loading = false;
+                            dom.busy_label = None;
+                        }
+                        acc.token_manager.loading = false;
+                        acc.token_manager.creating = false;
+                    }
+                    if is_active {
+                        self.show_review_modal = false;
+                    }
+                }
 
                 BackendEvent::Connected {
                     account_id,
@@ -305,6 +356,7 @@ impl DesecApp {
         {
             let pending = self.pending_add.take().expect("checked above");
             let pending_id = pending.id.clone();
+            let pending_source = pending.source;
             let pending_token = pending.token.clone();
             let fallback_idx = self.accounts.len() + 1;
             let (label, custom_label) = match pending.custom_label.clone() {
@@ -328,8 +380,8 @@ impl DesecApp {
                 label,
                 email,
                 custom_label,
-                AccountSource::Token,
-                Some(pending_token),
+                pending_source,
+                pending_token,
                 status_message,
             );
             acc.sync_domains(domains);

@@ -21,13 +21,16 @@ use self::modals::ConfirmDiscard;
 
 struct PendingAddAccount {
     id: String,
-    token: String,
+    source: AccountSource,
+    token: Option<String>,
     custom_label: Option<String>,
 }
 
 impl Drop for PendingAddAccount {
     fn drop(&mut self) {
-        token::scrub_secret(&mut self.token);
+        if let Some(token) = &mut self.token {
+            token::scrub_secret(token);
+        }
     }
 }
 
@@ -174,6 +177,57 @@ impl DesecApp {
             .map(|acc| acc.id.clone())
     }
 
+    fn start_login(&mut self, email: String, password: String) {
+        let existing_ids: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
+        let account_id = token::generate_account_id(&existing_ids);
+        self.pending_add = Some(PendingAddAccount {
+            id: account_id.clone(),
+            source: AccountSource::Login,
+            token: None,
+            custom_label: None,
+        });
+
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.connecting = true;
+            modal.error = None;
+        }
+
+        self.backend.send(BackendCommand::Login {
+            account_id,
+            email,
+            password,
+        });
+    }
+
+    fn submit_totp(&mut self, account_id: String, device_id: String, code: String) {
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.connecting = true;
+            modal.error = None;
+        }
+
+        self.backend.send(BackendCommand::VerifyTotp {
+            account_id,
+            device_id,
+            code,
+        });
+    }
+
+    fn cancel_totp(&mut self, account_id: String) {
+        self.backend.send(BackendCommand::CancelTotp { account_id });
+        if self
+            .pending_add
+            .as_ref()
+            .is_some_and(|p| p.source.is_login_session())
+        {
+            self.pending_add = None;
+        }
+        if let Some(modal) = &mut self.accounts_modal {
+            modal.totp = None;
+            modal.connecting = false;
+            modal.error = None;
+        }
+    }
+
     fn start_add_account(&mut self, mut token_val: String, custom_label: Option<String>) {
         if let Some(existing_id) = self.find_existing_account_for_token(&token_val) {
             token::scrub_secret(&mut token_val);
@@ -189,7 +243,8 @@ impl DesecApp {
         let account_id = token::generate_account_id(&existing_ids);
         self.pending_add = Some(PendingAddAccount {
             id: account_id.clone(),
-            token: token_val.clone(),
+            source: AccountSource::Token,
+            token: Some(token_val.clone()),
             custom_label,
         });
 
@@ -404,13 +459,14 @@ impl DesecApp {
         let blocked = self.is_active_view_blocked();
         let mut open_editor: Option<RecordEditorModal> = None;
         let mut retry_account_id: Option<String> = None;
+        let mut relogin_account: Option<(String, Option<String>)> = None;
         let mut retry_domain: Option<(String, String)> = None;
         let mut tokens_action: Option<(String, crate::ui::tokens_view::TokensViewAction)> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(acc) = self.active_account_mut() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("No active account.");
+                    ui.label("No active session.");
                 });
                 return;
             };
@@ -419,10 +475,18 @@ impl DesecApp {
                 ui.centered_and_justified(|ui| {
                     if acc.connection == ConnectionState::Failed {
                         ui.vertical_centered(|ui| {
-                            ui.label("Failed to connect this account.");
-                            ui.add_space(6.0);
-                            if ui.button("Retry").clicked() {
-                                retry_account_id = Some(acc.id.clone());
+                            if acc.source.is_login_session() {
+                                ui.label("Session expired.");
+                                ui.add_space(6.0);
+                                if ui.button("Log in again").clicked() {
+                                    relogin_account = Some((acc.id.clone(), acc.email.clone()));
+                                }
+                            } else {
+                                ui.label("Failed to connect this account.");
+                                ui.add_space(6.0);
+                                if ui.button("Retry").clicked() {
+                                    retry_account_id = Some(acc.id.clone());
+                                }
                             }
                         });
                     } else if acc.is_account_busy() {
@@ -527,6 +591,13 @@ impl DesecApp {
         if let Some(id) = retry_account_id {
             self.connect_account(&id);
         }
+        if let Some((id, email)) = relogin_account {
+            self.remove_account_now(&id);
+            self.accounts_modal = Some(match email {
+                Some(email) => AccountsModal::with_email(email),
+                None => AccountsModal::new(),
+            });
+        }
         if let Some((acc_id, domain)) = retry_domain {
             self.request_fetch_zone(&acc_id, &domain);
         }
@@ -559,5 +630,9 @@ impl eframe::App for DesecApp {
 
         let ctx = ui.ctx().clone();
         self.render_modals(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.backend.shutdown_blocking();
     }
 }

@@ -328,8 +328,13 @@ impl DesecApp {
                     {
                         self.show_about_modal = true;
                     }
+                    let accounts_btn = if self.accounts.is_empty() {
+                        "Log in"
+                    } else {
+                        "Accounts"
+                    };
                     if ui
-                        .add_enabled(!modal_open, egui::Button::new("Accounts"))
+                        .add_enabled(!modal_open, egui::Button::new(accounts_btn))
                         .clicked()
                     {
                         self.accounts_modal = Some(AccountsModal::new());
