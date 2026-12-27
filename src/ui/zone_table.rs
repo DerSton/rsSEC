@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use eframe::egui::{self, RichText, Stroke, Ui};
 
-use crate::model::{RowStatus, RrsetKey, ValueDiffKind, ZoneRow};
+use crate::model::{RowStatus, RrsetKey, Timestamp, ValueDiffKind, ZoneRow, ZoneSort};
 use crate::state::DomainState;
 use crate::ui::editor_modal::RecordEditorModal;
 use crate::ui::theme::{color_added, color_deleted, color_modified, status_color};
@@ -31,6 +31,15 @@ pub fn render_filter_bar(
                     ui.selectable_value(&mut dom.type_filter, "All".to_owned(), "All");
                     for rtype in available_types {
                         ui.selectable_value(&mut dom.type_filter, rtype.clone(), rtype);
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("zone_sort")
+                .selected_text(dom.sort.label())
+                .width(95.0)
+                .show_ui(ui, |ui| {
+                    for sort in ZoneSort::ALL {
+                        ui.selectable_value(&mut dom.sort, sort, sort.label());
                     }
                 });
 
@@ -117,6 +126,7 @@ pub fn render_zone_table(
     busy: bool,
 ) -> TableActions {
     let mut actions = TableActions::default();
+    let now_secs = Timestamp::now_unix_secs();
 
     render_select_all_bar(ui, rows, selected_keys);
     ui.add_space(4.0);
@@ -135,7 +145,7 @@ pub fn render_zone_table(
 
                 frame.show(ui, |ui| {
                     ui.set_min_width(card_min_width);
-                    render_card_header(ui, row, selected_keys, busy, &mut actions);
+                    render_card_header(ui, row, selected_keys, busy, now_secs, &mut actions);
                     ui.separator();
                     render_card_records(ui, row);
                 });
@@ -172,6 +182,7 @@ fn render_card_header(
     row: &ZoneRow,
     selected_keys: &mut BTreeSet<RrsetKey>,
     busy: bool,
+    now_secs: i64,
     actions: &mut TableActions,
 ) {
     ui.horizontal(|ui| {
@@ -184,7 +195,12 @@ fn render_card_header(
             }
         }
 
-        ui.label(style_key_text(ui, row.key.display_subname(), row.status));
+        let sub_resp = ui.label(style_key_text(ui, row.key.display_subname(), row.status));
+        if let Some(meta) = &row.meta {
+            sub_resp.on_hover_ui(|ui| {
+                render_meta_tooltip(ui, meta);
+            });
+        }
         ui.separator();
         ui.label(style_key_text(ui, &row.key.rtype, row.status));
         ui.separator();
@@ -214,8 +230,35 @@ fn render_card_header(
                     actions.revert_key = Some(row.key.clone());
                 }
             });
+
+            if let Some(meta) = &row.meta {
+                ui.add_space(6.0);
+                let age = meta.last_activity().relative(now_secs);
+                ui.label(RichText::new(age).weak()).on_hover_ui(|ui| {
+                    render_meta_tooltip(ui, meta);
+                });
+            }
         });
     });
+}
+
+fn render_meta_tooltip(ui: &mut Ui, meta: &crate::model::RrsetMeta) {
+    egui::Grid::new("rrset_meta_tooltip")
+        .num_columns(2)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("FQDN").weak());
+            ui.monospace(&meta.name);
+            ui.end_row();
+            ui.label(RichText::new("Created").weak());
+            ui.monospace(&meta.created.formatted);
+            ui.end_row();
+            if let Some(touched) = &meta.touched {
+                ui.label(RichText::new("Touched").weak());
+                ui.monospace(&touched.formatted);
+                ui.end_row();
+            }
+        });
 }
 
 fn style_key_text(ui: &Ui, text: &str, status: RowStatus) -> RichText {

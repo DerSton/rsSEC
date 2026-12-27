@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use desec::api::rrsets::MAX_TTL;
 use desec::{RecordType, Subname};
@@ -47,9 +48,135 @@ pub const RECORD_TYPES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timestamp {
+    pub unix_secs: i64,
+    pub formatted: String,
+}
+
+impl Timestamp {
+    pub fn now_unix_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn relative(&self, now_secs: i64) -> String {
+        let delta = now_secs.saturating_sub(self.unix_secs).max(0);
+        if delta < 60 {
+            "just now".to_owned()
+        } else if delta < 3600 {
+            format!("{}m ago", delta / 60)
+        } else if delta < 86_400 {
+            format!("{}h ago", delta / 3600)
+        } else if delta < 86_400 * 30 {
+            format!("{}d ago", delta / 86_400)
+        } else if delta < 86_400 * 365 {
+            format!("{}mo ago", delta / (86_400 * 30))
+        } else {
+            format!("{}y ago", delta / (86_400 * 365))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RrsetMeta {
+    pub name: String,
+    pub created: Timestamp,
+    pub touched: Option<Timestamp>,
+}
+
+impl RrsetMeta {
+    pub fn last_activity(&self) -> &Timestamp {
+        self.touched.as_ref().unwrap_or(&self.created)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZoneSort {
+    #[default]
+    Name,
+    Touched,
+    Created,
+    Type,
+}
+
+impl ZoneSort {
+    pub const ALL: [Self; 4] = [Self::Name, Self::Touched, Self::Created, Self::Type];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Touched => "Touched",
+            Self::Created => "Created",
+            Self::Type => "Type",
+        }
+    }
+}
+
+pub fn sort_rows(rows: &mut [ZoneRow], sort: ZoneSort) {
+    match sort {
+        ZoneSort::Name => rows.sort_by(|a, b| a.key.cmp(&b.key)),
+        ZoneSort::Touched => rows.sort_by(|a, b| {
+            let ta = a.meta.as_ref().map(|m| m.last_activity().unix_secs);
+            let tb = b.meta.as_ref().map(|m| m.last_activity().unix_secs);
+            match (tb, ta) {
+                (Some(b_ts), Some(a_ts)) => b_ts.cmp(&a_ts).then_with(|| a.key.cmp(&b.key)),
+                (Some(_), None) => Ordering::Greater,
+                (None, Some(_)) => Ordering::Less,
+                (None, None) => a.key.cmp(&b.key),
+            }
+        }),
+        ZoneSort::Created => rows.sort_by(|a, b| {
+            let ca = a.meta.as_ref().map(|m| m.created.unix_secs);
+            let cb = b.meta.as_ref().map(|m| m.created.unix_secs);
+            match (cb, ca) {
+                (Some(b_ts), Some(a_ts)) => b_ts.cmp(&a_ts).then_with(|| a.key.cmp(&b.key)),
+                (Some(_), None) => Ordering::Greater,
+                (None, Some(_)) => Ordering::Less,
+                (None, None) => a.key.cmp(&b.key),
+            }
+        }),
+        ZoneSort::Type => rows.sort_by(|a, b| {
+            a.key
+                .rtype
+                .cmp(&b.key.rtype)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainKeyInfo {
+    pub dnskey: String,
+    pub ds: Vec<String>,
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainDetails {
+    pub name: String,
+    pub minimum_ttl: u32,
+    pub created: Timestamp,
+    pub published: Option<Timestamp>,
+    pub touched: Option<Timestamp>,
+    pub keys: Vec<DomainKeyInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountMeta {
+    pub created: Timestamp,
+    pub limit_domains: Option<u32>,
+    pub domains_under_management: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainSummary {
     pub name: String,
     pub minimum_ttl: u32,
+    pub created: Option<Timestamp>,
+    pub published: Option<Timestamp>,
+    pub touched: Option<Timestamp>,
 }
 
 /// Unique identity of an RRset within a zone: `(subname, type)`.
@@ -173,6 +300,7 @@ pub struct ZoneRow {
     pub status: RowStatus,
     pub remote: Option<RrsetData>,
     pub local: Option<RrsetData>,
+    pub meta: Option<RrsetMeta>,
 }
 
 impl ZoneRow {
@@ -327,19 +455,31 @@ pub struct ZoneState {
     pub minimum_ttl: u32,
     pub remote: BTreeMap<RrsetKey, RrsetData>,
     pub local: BTreeMap<RrsetKey, RrsetData>,
+    pub meta: BTreeMap<RrsetKey, RrsetMeta>,
 }
 
 impl ZoneState {
+    #[cfg(test)]
     pub fn from_remote(
         domain: String,
         minimum_ttl: u32,
         rrsets: BTreeMap<RrsetKey, RrsetData>,
+    ) -> Self {
+        Self::from_remote_with_meta(domain, minimum_ttl, rrsets, BTreeMap::new())
+    }
+
+    pub fn from_remote_with_meta(
+        domain: String,
+        minimum_ttl: u32,
+        rrsets: BTreeMap<RrsetKey, RrsetData>,
+        meta: BTreeMap<RrsetKey, RrsetMeta>,
     ) -> Self {
         Self {
             domain,
             minimum_ttl,
             local: rrsets.clone(),
             remote: rrsets,
+            meta,
         }
     }
 
@@ -353,33 +493,39 @@ impl ZoneState {
     pub fn rows(&self) -> Vec<ZoneRow> {
         self.all_keys()
             .into_iter()
-            .filter_map(|key| match (self.remote.get(&key), self.local.get(&key)) {
-                (Some(rem), Some(loc)) => {
-                    let status = if rem == loc {
-                        RowStatus::Synced
-                    } else {
-                        RowStatus::Modified
-                    };
-                    Some(ZoneRow {
+            .filter_map(|key| {
+                let meta = self.meta.get(&key).cloned();
+                match (self.remote.get(&key), self.local.get(&key)) {
+                    (Some(rem), Some(loc)) => {
+                        let status = if rem == loc {
+                            RowStatus::Synced
+                        } else {
+                            RowStatus::Modified
+                        };
+                        Some(ZoneRow {
+                            key,
+                            status,
+                            remote: Some(rem.clone()),
+                            local: Some(loc.clone()),
+                            meta,
+                        })
+                    }
+                    (None, Some(loc)) => Some(ZoneRow {
                         key,
-                        status,
-                        remote: Some(rem.clone()),
+                        status: RowStatus::Added,
+                        remote: None,
                         local: Some(loc.clone()),
-                    })
+                        meta,
+                    }),
+                    (Some(rem), None) => Some(ZoneRow {
+                        key,
+                        status: RowStatus::Deleted,
+                        remote: Some(rem.clone()),
+                        local: None,
+                        meta,
+                    }),
+                    (None, None) => None,
                 }
-                (None, Some(loc)) => Some(ZoneRow {
-                    key,
-                    status: RowStatus::Added,
-                    remote: None,
-                    local: Some(loc.clone()),
-                }),
-                (Some(rem), None) => Some(ZoneRow {
-                    key,
-                    status: RowStatus::Deleted,
-                    remote: Some(rem.clone()),
-                    local: None,
-                }),
-                (None, None) => None,
             })
             .collect()
     }
@@ -625,6 +771,79 @@ mod tests {
         assert!(
             zone.set_ttl_bulk(&[RrsetKey::new("www", "A")], 86_401)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn timestamp_relative_formats_units() {
+        let now = 1_700_000_000;
+        let ts = |delta| Timestamp {
+            unix_secs: now - delta,
+            formatted: String::new(),
+        };
+        assert_eq!(ts(0).relative(now), "just now");
+        assert_eq!(ts(59).relative(now), "just now");
+        assert_eq!(ts(120).relative(now), "2m ago");
+        assert_eq!(ts(7_200).relative(now), "2h ago");
+        assert_eq!(ts(86_400 * 5).relative(now), "5d ago");
+        assert_eq!(ts(86_400 * 65).relative(now), "2mo ago");
+        assert_eq!(ts(86_400 * 400).relative(now), "1y ago");
+    }
+
+    #[test]
+    fn sort_rows_orders_by_name_touched_created_and_type() {
+        let mk = |sub: &str, rtype: &str, created: i64, touched: Option<i64>| ZoneRow {
+            key: RrsetKey::new(sub, rtype),
+            status: RowStatus::Synced,
+            remote: Some(RrsetData::new(3600, vec!["192.0.2.1".to_owned()])),
+            local: Some(RrsetData::new(3600, vec!["192.0.2.1".to_owned()])),
+            meta: Some(RrsetMeta {
+                name: format!("{sub}.example.com."),
+                created: Timestamp {
+                    unix_secs: created,
+                    formatted: String::new(),
+                },
+                touched: touched.map(|t| Timestamp {
+                    unix_secs: t,
+                    formatted: String::new(),
+                }),
+            }),
+        };
+
+        let mut rows = vec![
+            mk("b", "TXT", 100, Some(300)),
+            mk("a", "A", 200, Some(250)),
+            ZoneRow {
+                key: RrsetKey::new("c", "MX"),
+                status: RowStatus::Added,
+                remote: None,
+                local: Some(RrsetData::new(3600, vec!["10 mail.example.com.".to_owned()])),
+                meta: None,
+            },
+        ];
+
+        sort_rows(&mut rows, ZoneSort::Name);
+        assert_eq!(
+            rows.iter().map(|r| r.key.subname.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+
+        sort_rows(&mut rows, ZoneSort::Touched);
+        assert_eq!(
+            rows.iter().map(|r| r.key.subname.as_str()).collect::<Vec<_>>(),
+            vec!["b", "a", "c"]
+        );
+
+        sort_rows(&mut rows, ZoneSort::Created);
+        assert_eq!(
+            rows.iter().map(|r| r.key.subname.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+
+        sort_rows(&mut rows, ZoneSort::Type);
+        assert_eq!(
+            rows.iter().map(|r| r.key.rtype.as_str()).collect::<Vec<_>>(),
+            vec!["A", "MX", "TXT"]
         );
     }
 }

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-use crate::model::{RECORD_TYPES, RrsetData, RrsetKey, ZoneRow, ZoneState};
+use crate::model::{RECORD_TYPES, RrsetData, RrsetKey, RrsetMeta, ZoneRow, ZoneState};
 use crate::rdata::{
     FieldSpec, default_fields_for_type, parse_record_to_fields, schema_for_type,
     validate_and_format,
@@ -21,6 +21,7 @@ pub struct RecordEditorModal {
     pub last_effective_type: String,
     pub ttl_input: String,
     pub rows: Vec<Vec<String>>,
+    pub meta: Option<RrsetMeta>,
     pub error: Option<String>,
 }
 
@@ -38,6 +39,7 @@ impl RecordEditorModal {
             last_effective_type: rtype.clone(),
             ttl_input: default_ttl.to_string(),
             rows: vec![default_fields_for_type(&rtype)],
+            meta: None,
             error: None,
         }
     }
@@ -68,6 +70,7 @@ impl RecordEditorModal {
             last_effective_type: rtype,
             ttl_input: data.ttl.to_string(),
             rows,
+            meta: row.meta.clone(),
             error: None,
         }
     }
@@ -194,6 +197,19 @@ pub fn render_editor_modal(
             if let Some(err) = &modal.error {
                 ui.add_space(4.0);
                 ui.label(err);
+            }
+
+            if let Some(meta) = &modal.meta {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&meta.name).monospace().weak());
+                    ui.separator();
+                    ui.label(RichText::new(format!("Created {}", meta.created.formatted)).weak());
+                    if let Some(touched) = &meta.touched {
+                        ui.separator();
+                        ui.label(RichText::new(format!("Touched {}", touched.formatted)).weak());
+                    }
+                });
             }
 
             ui.separator();

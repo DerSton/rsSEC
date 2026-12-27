@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 use uuid::Uuid;
 
-use crate::model::{DiffSummary, ZoneState};
+use crate::model::{DiffSummary, Timestamp, ZoneState};
 use crate::state::{AccountViewMode, ConnectionState, TokenEntry};
 use crate::ui::accounts_modal::AccountsModal;
 use crate::ui::theme::{color_added, color_deleted, color_modified};
@@ -81,6 +81,21 @@ impl DesecApp {
                                         acc.source.label(),
                                         acc.connection.tag()
                                     ));
+                                    if let Some(meta) = &acc.meta {
+                                        match (meta.domains_under_management, meta.limit_domains) {
+                                            (Some(used), Some(limit)) => {
+                                                ui.label(format!("Domains: {used} / {limit}"));
+                                            }
+                                            (None, Some(limit)) => {
+                                                ui.label(format!("Domain limit: {limit}"));
+                                            }
+                                            (Some(used), None) => {
+                                                ui.label(format!("Domains: {used}"));
+                                            }
+                                            (None, None) => {}
+                                        }
+                                        ui.label(format!("Created: {}", meta.created.formatted));
+                                    }
                                     if pending > 0 {
                                         ui.label(format!(
                                             "{pending} pending change(s) in {dirty_domains} domain(s)"
@@ -523,7 +538,9 @@ impl DesecApp {
 
     pub(super) fn render_bottom_bar(&mut self, ui: &mut egui::Ui) {
         let mut dismiss_error = false;
-        let (error_banner, busy_label, status_message, min_ttl) = match self.active_account() {
+        let mut open_zone_info: Option<(String, String, bool)> = None;
+        let modal_open = self.has_open_modal();
+        let (error_banner, busy_label, status_message, zone_footer) = match self.active_account() {
             Some(acc) if acc.view_mode == AccountViewMode::Tokens => {
                 let error = acc
                     .token_manager
@@ -564,8 +581,18 @@ impl DesecApp {
                 } else {
                     acc.status_message.clone()
                 };
-                let min_ttl = dom.and_then(|d| d.zone.as_ref()).map(|z| z.minimum_ttl);
-                (error, busy, status, min_ttl)
+                let footer = dom.map(|d| {
+                    (
+                        acc.id.clone(),
+                        d.name.clone(),
+                        d.zone.as_ref().map(|z| z.minimum_ttl),
+                        d.created.clone(),
+                        d.published.clone(),
+                        d.touched.clone(),
+                        d.details.is_none() && !d.loading_details,
+                    )
+                });
+                (error, busy, status, footer)
             }
             None => (None, None, "No account connected".to_owned(), None),
         };
@@ -589,13 +616,62 @@ impl DesecApp {
                     ui.label(status_message);
                 }
 
-                if let Some(min_ttl) = min_ttl {
+                if let Some((acc_id, dom_name, min_ttl, created, published, touched, needs_fetch)) =
+                    zone_footer
+                {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!("Min TTL: {min_ttl}s"));
+                        if ui
+                            .add_enabled(!modal_open, egui::Button::new("Info"))
+                            .clicked()
+                        {
+                            open_zone_info = Some((acc_id, dom_name, needs_fetch));
+                        }
+                        if let Some(min_ttl) = min_ttl {
+                            ui.separator();
+                            ui.label(format!("Min TTL {min_ttl}s"));
+                        }
+                        let activity = published
+                            .as_ref()
+                            .map(|ts| ("Published", ts))
+                            .or_else(|| touched.as_ref().map(|ts| ("Touched", ts)));
+                        if let Some((kind, ts)) = activity {
+                            let now = Timestamp::now_unix_secs();
+                            ui.separator();
+                            ui.label(RichText::new(format!("{kind} {}", ts.relative(now))).weak())
+                                .on_hover_ui(|ui| {
+                                    egui::Grid::new("zone_footer_ts_tooltip")
+                                        .num_columns(2)
+                                        .spacing([12.0, 2.0])
+                                        .show(ui, |ui| {
+                                            if let Some(c) = &created {
+                                                ui.label(RichText::new("Created").weak());
+                                                ui.monospace(&c.formatted);
+                                                ui.end_row();
+                                            }
+                                            if let Some(p) = &published {
+                                                ui.label(RichText::new("Published").weak());
+                                                ui.monospace(&p.formatted);
+                                                ui.end_row();
+                                            }
+                                            if let Some(t) = &touched {
+                                                ui.label(RichText::new("Touched").weak());
+                                                ui.monospace(&t.formatted);
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
                     });
                 }
             });
         });
+
+        if let Some((acc_id, dom_name, needs_fetch)) = open_zone_info {
+            self.show_zone_info_modal = true;
+            if needs_fetch {
+                self.request_fetch_domain_details(&acc_id, &dom_name);
+            }
+        }
 
         if dismiss_error && let Some(acc) = self.active_account_mut() {
             if acc.view_mode == AccountViewMode::Tokens && acc.token_manager.error.is_some() {

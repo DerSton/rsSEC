@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
-use crate::model::{DomainSummary, RrsetData, RrsetKey, ZoneState};
+use crate::model::{
+    AccountMeta, DomainDetails, DomainSummary, RrsetData, RrsetKey, RrsetMeta, Timestamp,
+    ZoneSort, ZoneState,
+};
 use crate::token::AccountSource;
 use crate::token_model::{PolicyRule, TokenDraft, TokenInfo, TokenPolicyState};
 
@@ -176,6 +179,12 @@ impl ConnectionState {
 pub struct DomainState {
     pub name: String,
     pub minimum_ttl: u32,
+    pub created: Option<Timestamp>,
+    pub published: Option<Timestamp>,
+    pub touched: Option<Timestamp>,
+    pub details: Option<DomainDetails>,
+    pub loading_details: bool,
+    pub details_error: Option<String>,
     pub loading: bool,
     pub busy_label: Option<String>,
     pub status_message: String,
@@ -184,6 +193,7 @@ pub struct DomainState {
 
     pub search_query: String,
     pub type_filter: String,
+    pub sort: ZoneSort,
     pub changes_only: bool,
     pub selected_keys: BTreeSet<RrsetKey>,
     pub bulk_ttl_input: String,
@@ -195,6 +205,12 @@ impl DomainState {
         Self {
             name: summary.name,
             minimum_ttl: summary.minimum_ttl,
+            created: summary.created,
+            published: summary.published,
+            touched: summary.touched,
+            details: None,
+            loading_details: false,
+            details_error: None,
             loading: false,
             busy_label: None,
             status_message: "Not loaded".to_owned(),
@@ -202,6 +218,7 @@ impl DomainState {
             zone: None,
             search_query: String::new(),
             type_filter: "All".to_owned(),
+            sort: ZoneSort::Name,
             changes_only: false,
             selected_keys: BTreeSet::new(),
             bulk_ttl_input,
@@ -221,13 +238,15 @@ impl DomainState {
         &mut self,
         minimum_ttl: u32,
         rrsets: BTreeMap<RrsetKey, RrsetData>,
+        meta: BTreeMap<RrsetKey, RrsetMeta>,
         status_message: String,
     ) {
         self.minimum_ttl = minimum_ttl;
-        self.zone = Some(ZoneState::from_remote(
+        self.zone = Some(ZoneState::from_remote_with_meta(
             self.name.clone(),
             minimum_ttl,
             rrsets,
+            meta,
         ));
         self.selected_keys.clear();
         self.loading = false;
@@ -263,6 +282,7 @@ pub struct AccountState {
     pub id: String,
     pub label: String,
     pub email: Option<String>,
+    pub meta: Option<AccountMeta>,
     pub source: AccountSource,
 
     pub connection: ConnectionState,
@@ -282,6 +302,7 @@ impl AccountState {
         id: String,
         label: String,
         email: Option<String>,
+        meta: Option<AccountMeta>,
         source: AccountSource,
         status_message: String,
     ) -> Self {
@@ -289,6 +310,7 @@ impl AccountState {
             id,
             label,
             email,
+            meta,
             source,
             connection: ConnectionState::Connected,
             busy_label: None,
@@ -353,6 +375,9 @@ impl AccountState {
             match self.domains.get_mut(&summary.name) {
                 Some(existing) => {
                     existing.minimum_ttl = summary.minimum_ttl;
+                    existing.created = summary.created;
+                    existing.published = summary.published;
+                    existing.touched = summary.touched;
                     if let Some(zone) = &mut existing.zone {
                         zone.minimum_ttl = summary.minimum_ttl;
                     }
@@ -383,6 +408,7 @@ mod tests {
             "acc-1".to_owned(),
             "alice@example.com".to_owned(),
             Some("alice@example.com".to_owned()),
+            None,
             AccountSource::Token,
             "Connected".to_owned(),
         )
@@ -395,10 +421,16 @@ mod tests {
             DomainSummary {
                 name: "a.example".to_owned(),
                 minimum_ttl: 3600,
+                created: None,
+                published: None,
+                touched: None,
             },
             DomainSummary {
                 name: "b.example".to_owned(),
                 minimum_ttl: 3600,
+                created: None,
+                published: None,
+                touched: None,
             },
         ]);
         assert_eq!(acc.active_domain.as_deref(), Some("a.example"));
@@ -413,7 +445,7 @@ mod tests {
         dom_a.search_query = "mail".to_owned();
         dom_a.type_filter = "TXT".to_owned();
         dom_a.changes_only = true;
-        dom_a.apply_loaded_zone(3600, rrsets_a, "loaded".to_owned());
+        dom_a.apply_loaded_zone(3600, rrsets_a, BTreeMap::new(), "loaded".to_owned());
         dom_a
             .zone
             .as_mut()
@@ -426,7 +458,7 @@ mod tests {
             .unwrap();
 
         let dom_b = acc.domains.get_mut("b.example").unwrap();
-        dom_b.apply_loaded_zone(3600, BTreeMap::new(), "loaded".to_owned());
+        dom_b.apply_loaded_zone(3600, BTreeMap::new(), BTreeMap::new(), "loaded".to_owned());
         dom_b
             .zone
             .as_mut()
@@ -448,10 +480,16 @@ mod tests {
             DomainSummary {
                 name: "a.example".to_owned(),
                 minimum_ttl: 7200,
+                created: None,
+                published: None,
+                touched: None,
             },
             DomainSummary {
                 name: "c.example".to_owned(),
                 minimum_ttl: 3600,
+                created: None,
+                published: None,
+                touched: None,
             },
         ]);
 

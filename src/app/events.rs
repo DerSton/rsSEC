@@ -1,5 +1,5 @@
 use crate::backend::BackendEvent;
-use crate::model::DomainSummary;
+use crate::model::{AccountMeta, DomainSummary};
 use crate::state::{AccountState, ConnectionState, TokenEntry};
 use crate::token;
 use crate::token_model::TokenPolicyState;
@@ -69,8 +69,9 @@ impl DesecApp {
                 BackendEvent::Connected {
                     account_id,
                     email,
+                    account_meta,
                     domains,
-                } => self.on_connected(account_id, email, domains),
+                } => self.on_connected(account_id, email, account_meta, domains),
 
                 BackendEvent::DomainsLoaded {
                     account_id,
@@ -96,11 +97,42 @@ impl DesecApp {
                     }
                 }
 
+                BackendEvent::DomainDetailsLoaded {
+                    account_id,
+                    details,
+                } => {
+                    if let Some(acc) = self.account_mut(&account_id)
+                        && let Some(dom) = acc.domains.get_mut(&details.name)
+                    {
+                        dom.minimum_ttl = details.minimum_ttl;
+                        dom.created = Some(details.created.clone());
+                        dom.published = details.published.clone();
+                        dom.touched = details.touched.clone();
+                        dom.details = Some(details);
+                        dom.loading_details = false;
+                        dom.details_error = None;
+                    }
+                }
+
+                BackendEvent::DomainDetailsError {
+                    account_id,
+                    domain,
+                    message,
+                } => {
+                    if let Some(acc) = self.account_mut(&account_id)
+                        && let Some(dom) = acc.domains.get_mut(&domain)
+                    {
+                        dom.loading_details = false;
+                        dom.details_error = Some(message);
+                    }
+                }
+
                 BackendEvent::ZoneLoaded {
                     account_id,
                     domain,
                     minimum_ttl,
                     rrsets,
+                    meta,
                 } => {
                     let count = rrsets.len();
                     let is_active_view = self.is_active_domain(&account_id, &domain);
@@ -110,6 +142,7 @@ impl DesecApp {
                         dom.apply_loaded_zone(
                             minimum_ttl,
                             rrsets,
+                            meta,
                             format!("{domain} ({count} RRsets)"),
                         );
                     }
@@ -132,11 +165,12 @@ impl DesecApp {
                         && let Some(dom) = acc.domains.get_mut(&domain)
                     {
                         match rrsets {
-                            Some(rrsets) => {
+                            Some((rrsets, meta)) => {
                                 let count = rrsets.len();
                                 dom.apply_loaded_zone(
                                     minimum_ttl,
                                     rrsets,
+                                    meta,
                                     format!("Applied {applied_count} to {domain} ({count} RRsets)"),
                                 );
                             }
@@ -344,6 +378,7 @@ impl DesecApp {
         &mut self,
         account_id: String,
         email: Option<String>,
+        account_meta: Option<AccountMeta>,
         domains: Vec<DomainSummary>,
     ) {
         if !self
@@ -371,6 +406,7 @@ impl DesecApp {
             pending_id.clone(),
             label,
             email,
+            account_meta,
             pending.source,
             status_message,
         );
