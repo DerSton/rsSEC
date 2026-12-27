@@ -6,6 +6,7 @@ use crate::state::{AccountViewMode, ConnectionState, TokenEntry};
 use crate::ui::accounts_modal::AccountsModal;
 use crate::ui::theme::{color_added, color_deleted, color_modified};
 use crate::ui::token_modals::CreateTokenModal;
+use crate::ui::zonefile_modal::ExportZoneModal;
 
 use super::DesecApp;
 use super::modals::ConfirmDiscard;
@@ -175,6 +176,7 @@ impl DesecApp {
         let mut switch_view_mode: Option<AccountViewMode> = None;
         let mut switched_to: Option<String> = None;
         let mut refresh_clicked = false;
+        let mut export_clicked = false;
         let mut discard_clicked = false;
         let mut selected_token_changed: Option<Uuid> = None;
         let mut tag_filter_changed: Option<Option<String>> = None;
@@ -239,6 +241,15 @@ impl DesecApp {
                         .clicked()
                     {
                         refresh_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            can_act_on_zone && snap.has_zone,
+                            egui::Button::new("Export"),
+                        )
+                        .clicked()
+                    {
+                        export_clicked = true;
                     }
                 } else {
                     ui.label("Token");
@@ -413,6 +424,14 @@ impl DesecApp {
             self.select_domain(&account_id, domain);
         } else if refresh_clicked {
             self.request_refresh_active(&account_id);
+        } else if export_clicked {
+            if let Some(zone) = self
+                .active_account()
+                .and_then(|a| a.active_domain())
+                .and_then(|d| d.zone.as_ref())
+            {
+                self.export_modal = Some(ExportZoneModal::from_zone(zone));
+            }
         } else if discard_clicked
             && let Some(acc) = self.active_account_mut()
             && let Some(dom) = acc.active_domain_mut()

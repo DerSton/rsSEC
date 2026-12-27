@@ -8,6 +8,7 @@ use crate::ui::modals::{ReviewModalAction, render_about_modal, render_review_mod
 use crate::ui::token_modals::{
     CreateTokenAction, render_create_token_modal, render_created_secret_modal,
 };
+use crate::ui::zonefile_modal::render_export_zone_modal;
 
 use super::DesecApp;
 
@@ -97,6 +98,16 @@ impl DesecApp {
                 }
                 EditorOutcome::Cancelled => {}
             }
+        }
+
+        if self.confirm_discard.is_none()
+            && let Some(mut modal) = self.export_modal.take()
+            && let Some(acc) = self.active_account()
+            && let Some(dom) = acc.active_domain()
+            && let Some(zone) = dom.zone.as_ref()
+            && !render_export_zone_modal(ctx, &mut modal, zone)
+        {
+            self.export_modal = Some(modal);
         }
 
         if self.confirm_discard.is_none() && self.show_review_modal {
