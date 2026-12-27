@@ -6,6 +6,7 @@ mod state;
 mod token;
 mod token_model;
 mod ui;
+mod zonefile;
 
 use eframe::egui;
 
