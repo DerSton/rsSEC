@@ -8,7 +8,7 @@ use eframe::egui;
 use uuid::Uuid;
 
 use crate::backend::{BackendCommand, BackendHandle};
-use crate::model::{RrsetKey, ZoneRow};
+use crate::model::{RrsetKey, ZoneRow, sort_rows};
 use crate::state::{AccountState, AccountViewMode, ConnectionState};
 use crate::token::{self, AccountSource};
 use crate::ui::accounts_modal::AccountsModal;
@@ -38,6 +38,7 @@ pub struct DesecApp {
     create_token_modal: Option<CreateTokenModal>,
     created_secret_modal: Option<CreatedTokenSecretModal>,
     show_review_modal: bool,
+    show_zone_info_modal: bool,
     show_about_modal: bool,
     confirm_discard: Option<ConfirmDiscard>,
     allowed_to_close: bool,
@@ -64,6 +65,7 @@ impl DesecApp {
             create_token_modal: None,
             created_secret_modal: None,
             show_review_modal: false,
+            show_zone_info_modal: false,
             show_about_modal: false,
             confirm_discard: None,
             allowed_to_close: false,
@@ -78,6 +80,7 @@ impl DesecApp {
             || self.create_token_modal.is_some()
             || self.created_secret_modal.is_some()
             || self.show_review_modal
+            || self.show_zone_info_modal
             || self.show_about_modal
             || self.confirm_discard.is_some()
     }
@@ -227,6 +230,25 @@ impl DesecApp {
         });
     }
 
+    fn request_fetch_domain_details(&mut self, account_id: &str, domain: &str) {
+        let Some(acc) = self.account_mut(account_id) else {
+            return;
+        };
+        let Some(dom) = acc.domains.get_mut(domain) else {
+            return;
+        };
+        if dom.loading_details {
+            return;
+        }
+        dom.loading_details = true;
+        dom.details_error = None;
+
+        self.backend.send(BackendCommand::FetchDomainDetails {
+            account_id: account_id.to_owned(),
+            domain: domain.to_owned(),
+        });
+    }
+
     fn request_fetch_tokens(&mut self, account_id: &str) {
         let Some(acc) = self.account_mut(account_id) else {
             return;
@@ -371,6 +393,7 @@ impl DesecApp {
             self.export_modal = None;
             self.import_modal = None;
             self.show_review_modal = false;
+            self.show_zone_info_modal = false;
 
             if let Some(next_id) = next_id {
                 self.activate_account(&next_id);
@@ -470,10 +493,11 @@ impl DesecApp {
             ui.separator();
 
             let query_lower = dom.search_query.trim().to_ascii_lowercase();
-            let rows: Vec<ZoneRow> = all_rows
+            let mut rows: Vec<ZoneRow> = all_rows
                 .into_iter()
                 .filter(|row| row.matches_filter(&query_lower, &dom.type_filter, dom.changes_only))
                 .collect();
+            sort_rows(&mut rows, dom.sort);
 
             if rows.is_empty() {
                 ui.centered_and_justified(|ui| {

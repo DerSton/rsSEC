@@ -4,7 +4,10 @@ use uuid::Uuid;
 use crate::backend::BackendCommand;
 use crate::ui::accounts_modal::{AccountListItem, AccountsModalAction, render_accounts_modal};
 use crate::ui::editor_modal::{EditorOutcome, render_editor_modal};
-use crate::ui::modals::{ReviewModalAction, render_about_modal, render_review_modal};
+use crate::ui::modals::{
+    ReviewModalAction, ZoneInfoAction, render_about_modal, render_review_modal,
+    render_zone_info_modal,
+};
 use crate::ui::token_modals::{
     CreateTokenAction, render_create_token_modal, render_created_secret_modal,
 };
@@ -288,6 +291,33 @@ impl DesecApp {
             && !render_created_secret_modal(ctx, &mut modal)
         {
             self.created_secret_modal = Some(modal);
+        }
+
+        if self.confirm_discard.is_none() && self.show_zone_info_modal {
+            let mut refresh_target: Option<(String, String)> = None;
+            let mut close_modal = false;
+
+            if let Some(acc) = self.active_account()
+                && let Some(dom) = acc.active_domain()
+            {
+                match render_zone_info_modal(ctx, dom) {
+                    ZoneInfoAction::None => {}
+                    ZoneInfoAction::Refresh => {
+                        refresh_target = Some((acc.id.clone(), dom.name.clone()));
+                    }
+                    ZoneInfoAction::Close => {
+                        close_modal = true;
+                    }
+                }
+            } else {
+                close_modal = true;
+            }
+
+            if close_modal {
+                self.show_zone_info_modal = false;
+            } else if let Some((acc_id, domain)) = refresh_target {
+                self.request_fetch_domain_details(&acc_id, &domain);
+            }
         }
 
         if self.confirm_discard.is_none() && self.show_about_modal && render_about_modal(ctx) {

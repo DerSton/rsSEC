@@ -64,6 +64,9 @@ mod tests {
                 &[DomainSummary {
                     name: "example.com".to_owned(),
                     minimum_ttl: 3600,
+                    created: None,
+                    published: None,
+                    touched: None,
                 }],
                 1
             ),
@@ -75,14 +78,23 @@ mod tests {
                     DomainSummary {
                         name: "a.example".to_owned(),
                         minimum_ttl: 3600,
+                        created: None,
+                        published: None,
+                        touched: None,
                     },
                     DomainSummary {
                         name: "b.example".to_owned(),
                         minimum_ttl: 3600,
+                        created: None,
+                        published: None,
+                        touched: None,
                     },
                     DomainSummary {
                         name: "c.example".to_owned(),
                         minimum_ttl: 3600,
+                        created: None,
+                        published: None,
+                        touched: None,
                     },
                 ],
                 1

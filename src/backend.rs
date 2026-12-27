@@ -14,9 +14,21 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::model::{DiffOp, DomainSummary, RrsetData, RrsetKey};
+use crate::model::{
+    AccountMeta, DiffOp, DomainDetails, DomainKeyInfo, DomainSummary, RrsetData, RrsetKey,
+    RrsetMeta, Timestamp,
+};
 use crate::token::scrub_secret;
 use crate::token_model::{PolicyApiOp, PolicyRule, TokenInfo};
+
+macro_rules! ts {
+    ($dt:expr) => {
+        Timestamp {
+            unix_secs: ($dt).timestamp(),
+            formatted: ($dt).format("%Y-%m-%d %H:%M UTC").to_string(),
+        }
+    };
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TotpDevice {
@@ -80,6 +92,10 @@ pub enum BackendCommand {
     FetchDomains {
         account_id: String,
     },
+    FetchDomainDetails {
+        account_id: String,
+        domain: String,
+    },
     FetchZone {
         account_id: String,
         domain: String,
@@ -132,24 +148,35 @@ pub enum BackendEvent {
     Connected {
         account_id: String,
         email: Option<String>,
+        account_meta: Option<AccountMeta>,
         domains: Vec<DomainSummary>,
     },
     DomainsLoaded {
         account_id: String,
         domains: Vec<DomainSummary>,
     },
+    DomainDetailsLoaded {
+        account_id: String,
+        details: DomainDetails,
+    },
+    DomainDetailsError {
+        account_id: String,
+        domain: String,
+        message: String,
+    },
     ZoneLoaded {
         account_id: String,
         domain: String,
         minimum_ttl: u32,
         rrsets: BTreeMap<RrsetKey, RrsetData>,
+        meta: BTreeMap<RrsetKey, RrsetMeta>,
     },
     ChangesApplied {
         account_id: String,
         domain: String,
         minimum_ttl: u32,
         applied_count: usize,
-        rrsets: Option<BTreeMap<RrsetKey, RrsetData>>,
+        rrsets: Option<(BTreeMap<RrsetKey, RrsetData>, BTreeMap<RrsetKey, RrsetMeta>)>,
         warning: Option<String>,
     },
     TokensLoaded {
@@ -351,6 +378,9 @@ async fn worker_loop(
                         BackendCommand::FetchDomains { account_id } => {
                             handle_fetch_domains(&clients, account_id).await
                         }
+                        BackendCommand::FetchDomainDetails { account_id, domain } => {
+                            handle_fetch_domain_details(&clients, account_id, domain).await
+                        }
                         BackendCommand::FetchZone {
                             account_id,
                             domain,
@@ -528,6 +558,7 @@ async fn handle_login(
 
     match fetch_domains(&authed).await {
         Ok(domains) => {
+            let account_meta = fetch_account_meta(&authed).await;
             scrub_secret(&mut token_secret);
             clients.write().await.insert(
                 account_id.clone(),
@@ -539,6 +570,7 @@ async fn handle_login(
             BackendEvent::Connected {
                 account_id,
                 email: Some(trimmed_email),
+                account_meta,
                 domains,
             }
         }
@@ -669,6 +701,7 @@ async fn handle_verify_totp(
 
     match fetch_domains(&client).await {
         Ok(domains) => {
+            let account_meta = fetch_account_meta(&client).await;
             pending_mfa.write().await.remove(&account_id);
             clients.write().await.insert(
                 account_id.clone(),
@@ -680,6 +713,7 @@ async fn handle_verify_totp(
             BackendEvent::Connected {
                 account_id,
                 email: Some(email),
+                account_meta,
                 domains,
             }
         }
@@ -711,7 +745,13 @@ async fn handle_connect(clients: &ClientsMap, account_id: String, token: &str) -
         Ok(domains) => {
             // `GET /auth/account/` requires `perm_manage_tokens`; scoped DNS tokens return 403,
             // so treat account metadata lookup as best-effort and fall back cleanly.
-            let email = new_client.account().get().await.ok().map(|acc| acc.email);
+            let acc = new_client.account().get().await.ok();
+            let email = acc.as_ref().map(|a| a.email.clone());
+            let account_meta = acc.map(|a| AccountMeta {
+                created: ts!(a.created),
+                limit_domains: a.limit_domains,
+                domains_under_management: a.domains_under_management,
+            });
             clients.write().await.insert(
                 account_id.clone(),
                 SessionClient {
@@ -722,6 +762,7 @@ async fn handle_connect(clients: &ClientsMap, account_id: String, token: &str) -
             BackendEvent::Connected {
                 account_id,
                 email,
+                account_meta,
                 domains,
             }
         }
@@ -760,6 +801,57 @@ async fn handle_fetch_domains(clients: &ClientsMap, account_id: String) -> Backe
     }
 }
 
+async fn handle_fetch_domain_details(
+    clients: &ClientsMap,
+    account_id: String,
+    domain: String,
+) -> BackendEvent {
+    let Some(session) = get_session(clients, &account_id).await else {
+        return BackendEvent::DomainDetailsError {
+            account_id,
+            domain,
+            message: "Not connected.".to_owned(),
+        };
+    };
+
+    match session.client.domains().get(&domain).await {
+        Ok(d) => {
+            let details = DomainDetails {
+                name: d.name,
+                minimum_ttl: d.minimum_ttl,
+                created: ts!(d.created),
+                published: d.published.map(|dt| ts!(dt)),
+                touched: d.touched.map(|dt| ts!(dt)),
+                keys: d
+                    .keys
+                    .into_iter()
+                    .map(|k| DomainKeyInfo {
+                        dnskey: k.dnskey,
+                        ds: k.ds,
+                        managed: k.managed,
+                    })
+                    .collect(),
+            };
+            BackendEvent::DomainDetailsLoaded {
+                account_id,
+                details,
+            }
+        }
+        Err(err) => {
+            if err.is_unauthorized()
+                && let Some(ev) = expire_session_if_login(clients, &account_id, &session).await
+            {
+                return ev;
+            }
+            BackendEvent::DomainDetailsError {
+                account_id,
+                domain,
+                message: format_desec_error(&err, None),
+            }
+        }
+    }
+}
+
 async fn handle_fetch_zone(
     clients: &ClientsMap,
     account_id: String,
@@ -772,11 +864,12 @@ async fn handle_fetch_zone(
     };
 
     match fetch_rrsets(&session.client, &domain).await {
-        Ok(rrsets) => BackendEvent::ZoneLoaded {
+        Ok((rrsets, meta)) => BackendEvent::ZoneLoaded {
             account_id,
             domain,
             minimum_ttl,
             rrsets,
+            meta,
         },
         Err(err) => {
             if err.is_unauthorized()
@@ -837,12 +930,12 @@ async fn handle_apply_changes(
 
     let applied_count = ops.len();
     match fetch_rrsets(&session.client, &domain).await {
-        Ok(rrsets) => BackendEvent::ChangesApplied {
+        Ok((rrsets, meta)) => BackendEvent::ChangesApplied {
             account_id,
             domain,
             minimum_ttl,
             applied_count,
-            rrsets: Some(rrsets),
+            rrsets: Some((rrsets, meta)),
             warning: None,
         },
         Err(err) => {
@@ -1232,6 +1325,14 @@ async fn handle_delete_token(
     }
 }
 
+async fn fetch_account_meta(client: &Client) -> Option<AccountMeta> {
+    client.account().get().await.ok().map(|a| AccountMeta {
+        created: ts!(a.created),
+        limit_domains: a.limit_domains,
+        domains_under_management: a.domains_under_management,
+    })
+}
+
 async fn fetch_domains(client: &Client) -> Result<Vec<DomainSummary>, DesecError> {
     let mut domains: Vec<DomainSummary> = client
         .domains()
@@ -1242,24 +1343,33 @@ async fn fetch_domains(client: &Client) -> Result<Vec<DomainSummary>, DesecError
         .map(|d| DomainSummary {
             name: d.name,
             minimum_ttl: d.minimum_ttl,
+            created: Some(ts!(d.created)),
+            published: d.published.map(|dt| ts!(dt)),
+            touched: d.touched.map(|dt| ts!(dt)),
         })
         .collect();
     domains.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(domains)
 }
 
-async fn fetch_rrsets(
-    client: &Client,
-    domain: &str,
-) -> Result<BTreeMap<RrsetKey, RrsetData>, DesecError> {
+type FetchedZone = (BTreeMap<RrsetKey, RrsetData>, BTreeMap<RrsetKey, RrsetMeta>);
+
+async fn fetch_rrsets(client: &Client, domain: &str) -> Result<FetchedZone, DesecError> {
     let raw: Vec<Rrset> = client.rrsets(domain).list().all().await?;
     let mut map = BTreeMap::new();
+    let mut meta = BTreeMap::new();
     for item in raw {
         let key = RrsetKey::new(item.subname.as_payload(), item.record_type.as_str());
         let data = RrsetData::new(item.ttl, item.records);
-        map.insert(key, data);
+        let item_meta = RrsetMeta {
+            name: item.name,
+            created: ts!(item.created),
+            touched: item.touched.map(|dt| ts!(dt)),
+        };
+        map.insert(key.clone(), data);
+        meta.insert(key, item_meta);
     }
-    Ok(map)
+    Ok((map, meta))
 }
 
 fn format_desec_error(err: &DesecError, ops: Option<&[DiffOp]>) -> String {
