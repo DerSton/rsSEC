@@ -16,7 +16,7 @@ use crate::ui::editor_modal::RecordEditorModal;
 use crate::ui::token_modals::{CreateTokenModal, CreatedTokenSecretModal};
 use crate::ui::tokens_view::render_tokens_view;
 use crate::ui::zone_table::{render_bulk_bar, render_filter_bar, render_zone_table};
-use crate::ui::zonefile_modal::ExportZoneModal;
+use crate::ui::zonefile_modal::{ExportZoneModal, ImportZoneModal};
 
 use self::modals::ConfirmDiscard;
 
@@ -34,6 +34,7 @@ pub struct DesecApp {
     accounts_modal: Option<AccountsModal>,
     editor_modal: Option<RecordEditorModal>,
     export_modal: Option<ExportZoneModal>,
+    import_modal: Option<ImportZoneModal>,
     create_token_modal: Option<CreateTokenModal>,
     created_secret_modal: Option<CreatedTokenSecretModal>,
     show_review_modal: bool,
@@ -59,6 +60,7 @@ impl DesecApp {
             accounts_modal: Some(AccountsModal::new()),
             editor_modal: None,
             export_modal: None,
+            import_modal: None,
             create_token_modal: None,
             created_secret_modal: None,
             show_review_modal: false,
@@ -72,6 +74,7 @@ impl DesecApp {
         self.accounts_modal.is_some()
             || self.editor_modal.is_some()
             || self.export_modal.is_some()
+            || self.import_modal.is_some()
             || self.create_token_modal.is_some()
             || self.created_secret_modal.is_some()
             || self.show_review_modal
@@ -366,6 +369,7 @@ impl DesecApp {
             self.active_account_id = next_id.clone();
             self.editor_modal = None;
             self.export_modal = None;
+            self.import_modal = None;
             self.show_review_modal = false;
 
             if let Some(next_id) = next_id {
